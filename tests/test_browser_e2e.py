@@ -123,6 +123,79 @@ def status_is_error(page) -> bool:
     return "error" in cls.split()
 
 
+def test_bounded_lf_suboption_and_parameters(page, monkeypatch):
+    """Real Pyodide computations follow the nested LF setting and both bounds."""
+    monkeypatch.setattr(sys.modules[__name__], '_COMPUTE_TIMEOUT_MS', 120_000)
+    assert not status_is_error(page)
+    open_accordion(page, "Settings")
+    assert not page.locator('#lf-bounded-switch').is_checked()
+    assert page.locator('#lf-bounded-switch').is_disabled()
+    toggle_switch(page, 'lf-switch', True)
+    assert page.locator('#lf-bounded-switch').is_enabled()
+    assert not page.locator('#lf-bounds-block').is_visible()
+    unbounded = page.evaluate('() => _lastData.R_ztf')
+    toggle_switch(page, 'lf-bounded-switch', True)
+    assert not status_is_error(page), _status_text(page)
+    assert page.evaluate('() => readParams().lf_bounded')
+    bounded = page.evaluate('() => _lastData.R_ztf')
+    assert 0 < bounded < unbounded
+    styles = page.evaluate("""() => ['exact-mode-subs','lf-mode-subs'].map(id => {
+        const s = getComputedStyle(document.getElementById(id));
+        return [s.marginLeft,s.paddingLeft,s.borderLeftWidth];
+    })""")
+    assert styles[0] == styles[1]
+    page.locator('#lf-mode-subs').scroll_into_view_if_needed()
+    page.screenshot(path=str(REPO_ROOT / 'output' / 'bounded_lf_settings.png'))
+    open_accordion(page, 'Parameters')
+    assert page.locator('#lf-bounds-block').is_visible()
+    assert page.locator('#lf_lmin_log_input').input_value() == '28'
+    assert page.locator('#lf_lmax_log_input').input_value() == '36'
+    page.locator('#lf-bounds-block').scroll_into_view_if_needed()
+    page.screenshot(path=str(REPO_ROOT / 'output' / 'bounded_lf_parameters.png'))
+    set_number_input(page, 'lf_lmin_log', 24)
+    assert page.evaluate('() => _lastData.R_ztf') > bounded
+    toggle_switch(page, 'lf-bounded-switch', False)
+    assert page.evaluate('() => _lastData.R_ztf') == pytest.approx(unbounded, rel=1e-10)
+    toggle_switch(page, 'lf-bounded-switch', True)
+    assert page.locator('#lf_lmin_log_input').input_value() == '24'
+    toggle_switch(page, 'lf-switch', False)
+    assert page.locator('#lf-bounded-switch').is_disabled()
+    assert not page.locator('#lf-bounds-block').is_visible()
+    assert not page.evaluate('() => readParams().lf_bounded')
+
+
+def test_bounded_lf_controls_without_runtime(browser, built_html):
+    """DOM-only fallback: exercise controls even when CDN downloads are blocked."""
+    page = browser.new_page(viewport={"width":1440,"height":1100})
+    page.route('https://**/*', lambda route: route.abort())
+    page.goto(built_html.as_uri())
+    open_accordion(page,'Settings')
+    assert page.locator('#lf-bounded-switch').is_disabled()
+    toggle_switch(page,'lf-switch',True)
+    assert page.locator('#lf-bounded-switch').is_enabled()
+    assert not page.locator('#lf-bounded-switch').is_checked()
+    toggle_switch(page,'lf-bounded-switch',True)
+    assert page.evaluate('() => readParams().lf_bounded')
+    page.locator('#lf-mode-subs').scroll_into_view_if_needed()
+    page.screenshot(path=str(REPO_ROOT/'output'/'bounded_lf_settings.png'))
+    open_accordion(page,'Parameters')
+    assert page.locator('#lf-bounds-block').is_visible()
+    page.locator('#lf-bounds-block').scroll_into_view_if_needed()
+    page.screenshot(path=str(REPO_ROOT/'output'/'bounded_lf_parameters.png'))
+    set_number_input(page,'lf_lmin_log',40)
+    assert page.locator('#lf_lmin_log_input').input_value()=='35.99'
+    set_number_input(page,'lf_lmax_log',10)
+    assert page.locator('#lf_lmax_log_input').input_value()=='36'
+    toggle_switch(page,'lf-switch',False)
+    assert not page.evaluate('() => readParams().lf_bounded')
+    assert page.locator('#lf-bounded-switch').is_disabled()
+    assert not page.locator('#lf-bounds-block').is_visible()
+    toggle_switch(page,'lf-switch',True)
+    assert page.locator('#lf-bounded-switch').is_checked()
+    assert page.locator('#lf_lmin_log_input').input_value()=='35.99'
+    page.close()
+
+
 def open_accordion(page, title: str) -> None:
     """Expand a collapsed sidebar <details> section (Constraints, Settings,
     ...) by clicking its <summary>, the way a real user would before they
@@ -187,12 +260,12 @@ def test_exact_cadence_anchors_and_window_switch(page):
     page.locator('[data-tab="nslice"]').click()
     thumb = page.locator('[data-id="nslice-tfix"] .cs-thumb')
     thumb.press("Home")
-    for _ in range(8):
+    for _ in range(9):
         thumb.press("ArrowRight")
     wait_for_compute(page)
     assert page.evaluate("() => _lastData.t_cad_fix_s") == 3600
     assert page.locator('#nslice-tfix-value').inner_text() == '1.00 hr'
-    for _ in range(2):
+    for _ in range(3):
         thumb.press("ArrowRight")
     wait_for_compute(page)
     assert page.evaluate("() => _lastData.t_cad_fix_s") == 7200
@@ -218,10 +291,13 @@ def test_ztf_observing_block_presets_switch_without_rounding(page):
     assert page.locator("#flive_input").get_attribute("step") == "0.001"
     assert float(page.locator("#flive_input").input_value()) == 0.166
 
+    assert "rubin" not in preset_options(page)
+    assert page.evaluate("() => _qdviewMode") == "cum"
+
     for preset, window, suffix, cadence, rate in [
-        ("ztf_public", 4.0, "ztf", 1.96, 41.2181330870),
-        ("ztf_hc", 6.0, "ztf_hc", 0.98, 42.8391115775),
-        ("ztf_public", 4.0, "ztf", 1.96, 41.2181330870),
+        ("ztf_public", 4.0, "ztf", 1.96, 48.9667376317),
+        ("ztf_hc", 6.0, "ztf_hc", 0.98, 49.5351084442),
+        ("ztf_public", 4.0, "ztf", 1.96, 48.9667376317),
     ]:
         select_preset(page, preset)
         assert not status_is_error(page), _status_text(page)
@@ -230,6 +306,11 @@ def test_ztf_observing_block_presets_switch_without_rounding(page):
         assert float(page.locator("#flive_input").input_value()) == 0.166
         assert float(page.locator("#i_input").input_value()) == 2
         data = page.evaluate("() => _lastData")
+        pointings = 160 if preset == "ztf_public" else 53
+        assert page.evaluate("() => ['tslice-nfix-slider','qdview-nfix-slider'].map(_sliceValue)") == [pointings, pointings]
+        assert page.evaluate("() => ['nslice-tfix-slider','qdview-tfix-slider'].map(_sliceValue)") == pytest.approx([cadence*3600]*2)
+        assert data["qdview_total_rate_q"] == pytest.approx(data[f"R_{suffix}"], rel=1e-10)
+        assert data["qdview_total_rate_D"] == pytest.approx(data[f"R_{suffix}"], rel=1e-10)
         assert all(n == round(n) for n in data["X_flat"])
         assert all(n == round(n) for n in data["N_sweep_flat"])
         assert all(data[k] == round(data[k]) for k in ("N_opt", "N_ztf", "N_ztf_hc"))
@@ -243,15 +324,6 @@ def test_ztf_observing_block_presets_switch_without_rounding(page):
     set_number_input(page, "tnight", 4.25)
     assert page.locator("#preset-select").input_value() == "none"
     assert not page.evaluate("() => paramsMatchPreset('ztf_public')")
-
-    # Rubin supplies no observing-window value; its existing budget floor still
-    # applies, and selecting public afterward must lower that floor back to 4 h.
-    select_preset(page, "rubin")
-    assert not status_is_error(page), _status_text(page)
-    assert math.isfinite(float(page.locator("#tnight_input").input_value()))
-    select_preset(page, "ztf_public")
-    assert float(page.locator("#tnight_input").input_value()) == 4.0
-    assert page.evaluate("() => paramsMatchPreset('ztf_public')")
 
 
 def test_live_fraction_uses_strict_quarter_hour_budget_floor(page):
@@ -287,8 +359,8 @@ def test_ztf_observing_blocks_exact_lf_and_invalid_counts(page, lf_on):
     toggle_switch(page, "lf-switch", checked=lf_on)
     toggle_switch(page, "full-integral-switch", checked=True)
     for preset, suffix, invalid_i, exact_rate in [
-        ("ztf_public", "ztf", 4, 42.0311531062),
-        ("ztf_hc", "ztf_hc", 8, 44.3718513870),
+        ("ztf_public", "ztf", 4, 42.0547332556),
+        ("ztf_hc", "ztf_hc", 8, 44.4050089696),
     ]:
         select_preset(page, preset)
         assert not status_is_error(page), _status_text(page)
@@ -297,7 +369,8 @@ def test_ztf_observing_blocks_exact_lf_and_invalid_counts(page, lf_on):
         assert page.locator("#lf-switch").is_checked() == lf_on
         assert data[f"t_exp_{suffix}_s"] == pytest.approx(28.9236 if suffix == "ztf" else 29.1998490566, abs=1e-6)
         if not lf_on:
-            assert data[f"R_{suffix}"] == pytest.approx(exact_rate, rel=1e-5)
+            # Reference: converged 8000-point, phase-resolving quadrature.
+            assert data[f"R_{suffix}"] == pytest.approx(exact_rate, rel=3e-5)
 
         set_number_input(page, "i", invalid_i)
         assert not status_is_error(page), _status_text(page)
@@ -311,7 +384,7 @@ def test_ztf_observing_blocks_exact_lf_and_invalid_counts(page, lf_on):
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("preset", ["none", "ztf_public", "ztf_hc", "rubin"])
+@pytest.mark.parametrize("preset", ["none", "ztf_public", "ztf_hc"])
 def test_toggling_exact_mode_never_shows_red_error(page, preset):
     if preset != "none":
         assert preset in preset_options(page), f"preset {preset!r} not found on this build"
@@ -533,7 +606,7 @@ def _linear_interp_on_dayline(day_lines, x, y):
     return None
 
 
-@pytest.mark.parametrize("preset", ["none", "ztf_public", "ztf_hc", "rubin"])
+@pytest.mark.parametrize("preset", ["none", "ztf_public", "ztf_hc"])
 def test_markers_sit_on_rendered_surface(page, preset):
     if preset != "none":
         select_preset(page, preset)
@@ -595,3 +668,174 @@ def test_ztf_marker_follows_flive_slider(page):
         "ZTF marker z did not respond to the sidebar f_live — evaluated on a "
         "model other than the displayed one?"
     )
+
+
+def test_distribution_guides_presets_and_lf_range(page):
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.set_viewport_size({"width": 1440, "height": 1000})
+    select_preset(page, "ztf_public")
+    assert page.locator('.mode-btn.active').get_attribute('data-mode') == 'cum'
+    snapshots = REPO_ROOT / "tmp" / "qdview-qa"
+    snapshots.mkdir(parents=True, exist_ok=True)
+    for tab, median_key in [("qview", "qdview_q_med"), ("dview", "qdview_D_med_Gpc")]:
+        page.locator(f'[data-tab="{tab}"]').click()
+        plot = page.locator(f'#plot-{tab}')
+        state = plot.evaluate("el => ({shapes: el.layout.shapes, annotations: el.layout.annotations, y: el.layout.yaxis, legend: el.layout.showlegend})")
+        median = page.evaluate(f"() => _lastData.{median_key}")
+        assert any(shape['x0'] == median and shape['line']['width'] == 2.5 for shape in state['shapes'])
+        assert any('med</sub>' in a['text'] for a in state['annotations'])
+        assert not state['legend']
+        assert all('=' not in a['text'] for a in state['annotations'] if a.get('name') == 'reference-label')
+        assert all(s['line']['color'] != '#fbbf24' for s in state['shapes'])
+        assert state['y']['type'] == 'linear'
+        expected = ([('q<sub>Euc</sub>', 'qdview_q_Euc')] if tab == 'qview' else [
+            ('D<sub>dec</sub>', 'qdview_D_dec_Gpc'),
+            ('D<sub>j</sub>', 'qdview_D_j_Gpc'),
+            ('D<sub>nr</sub>', 'qdview_D_nr_Gpc'),
+        ])
+        limits = plot.evaluate('el => el.layout.xaxis.range.map(x => 10**x)')
+        for label, key in expected:
+            value = page.evaluate(f'_lastData.{key}')
+            assert limits[0] <= value <= limits[1]
+            assert any(shape['x0'] == pytest.approx(value) for shape in state['shapes'])
+            assert any(a['text'] == label for a in state['annotations'])
+        _assert_annotation_text_clearance(plot)
+        page.screenshot(path=str(snapshots / f'{tab}-cumulative.png'))
+    focus = page.evaluate("""() => ({start: _distanceViewStart(_lastData),
+        gridStart: _lastData.qdview_D_grid_Gpc_flat[0], median: _lastData.qdview_D_med_Gpc})""")
+    assert focus['gridStart'] * 10 < focus['start']['x'] < focus['median']
+    assert 0 <= focus['start']['belowFraction'] < .01
+    page.locator('[data-mode="diff"]').click()
+    assert page.locator('#plot-dview').evaluate('el => el.layout.yaxis.type') == 'log'
+    page.screenshot(path=str(snapshots / 'distance-differential.png'))
+    page.locator('[data-mode="cum"]').click()
+    toggle_switch(page, 'lf-switch', checked=True)
+    toggle_switch(page, 'full-integral-switch', checked=True)
+    open_accordion(page, 'Parameters')
+    set_number_input(page, 'lf_alpha', -2.49)
+    assert not status_is_error(page), _status_text(page)
+    assert page.locator('#qdview-lf-note').is_visible()
+    state = page.evaluate("() => ({data: _lastData, layout: document.getElementById('plot-dview').layout})")
+    median = state['data']['qdview_D_med_Gpc']
+    assert state['data']['qdview_D_i_Gpc'] is None
+    for key in ['qdview_q_Euc', 'qdview_D_dec_Gpc', 'qdview_D_j_Gpc', 'qdview_D_nr_Gpc']:
+        assert state['data'][key] is None
+    assert not any(a['text'] in ['D<sub>dec</sub>', 'D<sub>j</sub>', 'D<sub>nr</sub>']
+                   for a in state['layout']['annotations'])
+    assert 10**state['layout']['xaxis']['range'][0] < median
+    assert any(shape['x0'] == median for shape in state['layout']['shapes'])
+    page.screenshot(path=str(snapshots / 'distance-lf-faint.png'))
+    page.locator('#theme-toggle').click()
+    page.screenshot(path=str(snapshots / 'distance-lf-light.png'))
+    assert not errors, errors
+
+
+def _assert_annotation_text_clearance(plot):
+    boxes = plot.locator('.annotation-text').evaluate_all("""nodes => nodes.map(node => {
+        const r = node.getBoundingClientRect();
+        return {text: node.textContent, x: r.x, y: r.y, right: r.right, bottom: r.bottom};
+    })""")
+    for i, a in enumerate(boxes):
+        for b in boxes[i + 1:]:
+            overlap_x = min(a['right'], b['right']) - max(a['x'], b['x'])
+            overlap_y = min(a['bottom'], b['bottom']) - max(a['y'], b['y'])
+            assert overlap_x < 1 or overlap_y < 1, f"Overlapping labels: {a['text']} / {b['text']}"
+
+
+def test_distribution_optical_status_and_reference_layout(page):
+    select_preset(page, 'ztf_public')
+    page.set_viewport_size({'width': 1100, 'height': 900})
+    page.locator('#theme-toggle').click()
+    snapshots = REPO_ROOT / 'tmp' / 'qdview-qa'
+    snapshots.mkdir(parents=True, exist_ok=True)
+    for tab in ['qview', 'dview']:
+        page.locator(f'[data-tab="{tab}"]').click()
+        page.wait_for_timeout(400)
+        _assert_annotation_text_clearance(page.locator(f'#plot-{tab}'))
+        assert page.locator('#qdview-optical-status').inner_text() == 'Optical: within-night'
+        page.screenshot(path=str(snapshots / f'{tab}-all-scales-light.png'))
+
+    wrap = page.locator('[data-id="qdview-tfix"]')
+    thumb = wrap.locator('.cs-thumb')
+    stops = wrap.evaluate('el => el.dataset.discreteValues.split(",").map(Number)')
+
+    def set_cadence(seconds):
+        current = float(page.locator('#qdview-tfix-slider').input_value())
+        start = min(range(len(stops)), key=lambda j: abs(stops[j] - current))
+        end = min(range(len(stops)), key=lambda j: abs(stops[j] - math.log10(seconds)))
+        assert 10**stops[end] == pytest.approx(seconds)
+        for _ in range(abs(end-start)):
+            thumb.press('ArrowRight' if end > start else 'ArrowLeft')
+        wait_for_compute(page)
+
+    for seconds, label in [
+        (14400, 'Optical: within-night'),
+        (21600, 'Cadence excluded by optical survey mode.'),
+        (86400, 'Optical: integer-day'),
+        (129600, 'Cadence excluded by optical survey mode.'),
+    ]:
+        set_cadence(seconds)
+        assert page.locator('#qdview-optical-status').inner_text() == label
+        assert not status_is_error(page), _status_text(page)
+        if label.startswith('Cadence'):
+            for tab in ['qview', 'dview']:
+                page.locator(f'[data-tab="{tab}"]').click()
+                annotations = page.locator(f'#plot-{tab}').evaluate('el => el.layout.annotations')
+                assert any(a['text'] == label for a in annotations)
+                assert page.locator(f'#plot-{tab}').evaluate('el => !el.layout.xaxis.visible && !el.layout.yaxis.visible')
+    page.screenshot(path=str(snapshots / 'optical-cadence-excluded.png'))
+    toggle_switch(page, 'optical-switch', checked=False)
+    assert page.locator('#qdview-optical-status').is_hidden()
+    assert page.evaluate('_lastData.qdview_total_rate_q > 0')
+    assert page.locator('#plot-dview').evaluate('el => el.layout.xaxis.visible && el.layout.yaxis.visible')
+
+
+def test_slice_inline_labels_and_caption_clearance(page):
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    page.set_viewport_size({'width': 1440, 'height': 1000})
+    select_preset(page, 'ztf_public')
+    snapshots = REPO_ROOT / 'tmp' / 'qdview-qa'
+    snapshots.mkdir(parents=True, exist_ok=True)
+    for regime_colors in [False, True]:
+        toggle_switch(page, 'regime-color-switch', checked=regime_colors)
+        for tab, reference, optimum in [
+            ('nslice', 'ZTF public N<sub>exp</sub>', 'N<sub>exp,opt</sub>'),
+            ('tslice', 'ZTF public t<sub>cad</sub>', 't<sub>cad,opt</sub>'),
+        ]:
+            page.locator(f'[data-tab="{tab}"]').click()
+            plot = page.locator(f'#plot-{tab}')
+            state = plot.evaluate('el => ({layout: el.layout, top: el._fullLayout._size.t})')
+            annotations = state['layout']['annotations']
+            assert not state['layout']['showlegend']
+            texts = [a['text'] for a in annotations]
+            assert reference in texts and optimum in texts and 'ZTF public rate' in texts
+            if not regime_colors:
+                assert 'R<sub>det</sub>' in texts
+            else:
+                assert any('Range ' in text for text in texts)
+            # Log-axis annotation positions must meet the physical reference lines.
+            rate_label = next(a for a in annotations if a['text'] == 'ZTF public rate')
+            assert 10**rate_label['y'] == pytest.approx(page.evaluate('_lastData.R_ztf'))
+            for a in annotations:
+                if a.get('name') == 'reference-label':
+                    assert any(10**a['x'] == pytest.approx(s.get('x0')) for s in state['layout']['shapes'])
+            caption = plot.locator('.annotation').filter(has_text='slice  |')
+            caption_box, plot_box = caption.bounding_box(), plot.bounding_box()
+            assert caption_box['y'] + caption_box['height'] < plot_box['y'] + state['top']
+            _assert_annotation_text_clearance(plot)
+            page.screenshot(path=str(snapshots / f'{tab}-regimes-{regime_colors}.png'))
+    page.locator('#theme-toggle').click()
+    page.set_viewport_size({'width': 1100, 'height': 900})
+    for tab in ['nslice', 'tslice']:
+        page.locator(f'[data-tab="{tab}"]').click()
+        page.wait_for_function("""id => {
+            const plot = document.getElementById(id);
+            return Math.abs(plot._fullLayout.width - plot.clientWidth) < 2
+                && Math.abs(plot._fullLayout.height - plot.clientHeight) < 2;
+        }""", arg=f'plot-{tab}')
+        page.wait_for_timeout(400)  # Let responsive label placement finish.
+        _assert_annotation_text_clearance(page.locator(f'#plot-{tab}'))
+        page.screenshot(path=str(snapshots / f'{tab}-light-narrow.png'))
+    assert not errors, errors

@@ -2,7 +2,7 @@
 
 Covers:
   1. Cumulative endpoint matches `rate_log10` / `rate_log10_full_integral`
-     under the same cross-filter.
+     under both sidebar population cuts.
   2. Differential trapezoidally integrates back to the cumulative at x=0
      (within ~1%).  This is the load-bearing test for the (3/2) factor in
      dR/dD and the dominant-term derivative formula for dR/dq.
@@ -142,42 +142,19 @@ def test_dRdD_respects_D_min(default_model):
 
 @pytest.mark.parametrize("full_on", [False, True])
 def test_qdview_cumulative_endpoint_matches_rate(full_on):
-    """Rq_cum[0] should match rate_log10(q_min=0, D_min=D_sidebar) at the
-    strategy point. Same for RD_cum[0] with q_min=q_sidebar, D_min=0."""
+    """Both plots use the same selected population and independent true total."""
     params = _default_params()
-    params["full_integral"] = full_on
-    params["qmin"] = 0.5            # cross-filters R(D)
-    params["Dmin_cm"] = 0.5 * GPC_TO_CM   # cross-filters R(q)
-
-    N_fix, t_cad_fix_s = 100.0, 86400.0
-    payload = bridge.compute_qdview(params, N_fix, t_cad_fix_s)
+    params.update(full_integral=full_on, qmin=0.5, Dmin_cm=0.5 * GPC_TO_CM)
+    N_fix, cadence = 100., 86400.
+    payload = bridge.compute_qdview(params, N_fix, cadence)
     assert payload.get("error") is None
-
-    state = bridge._build_models(params)
-    model = state["model_day"]  # default_params has optical=False
-    rate_fn = (model.rate_log10_full_integral if full_on else model.rate_log10)
-
-    # Rq_cum at q=0: rate filtered to q≥0, D≥D_sidebar
-    expected_q = 10.0 ** float(rate_fn(
-        10, np.array([N_fix]), np.array([t_cad_fix_s]),
-        q_min=0.0, D_min_cm=params["Dmin_cm"],
-    )[0])
-    Rq_cum_0 = payload["qdview_Rq_cum_flat"][0]
-    assert Rq_cum_0 is not None and math.isclose(Rq_cum_0, expected_q, rel_tol=5e-3)
-
-    # RD_cum at D=0: rate filtered to q≥q_sidebar, D≥0.
-    # In full-integral mode, RD_cum is built by integrating dR/dD on a 200-pt
-    # D-grid via level-set inversion of D_eff(q); rate_log10_full_integral
-    # trapezoids over q at N_q=500. The two routes agree analytically but
-    # diverge ~1% at N_D=200 due to discretization across the q_dec/q_j
-    # transitions in D_eff(q).
-    expected_D = 10.0 ** float(rate_fn(
-        10, np.array([N_fix]), np.array([t_cad_fix_s]),
-        q_min=params["qmin"], D_min_cm=0.0,
-    )[0])
-    RD_cum_0 = payload["qdview_RD_cum_flat"][0]
-    tol_D = 1.5e-2 if full_on else 5e-3
-    assert RD_cum_0 is not None and math.isclose(RD_cum_0, expected_D, rel_tol=tol_D)
+    model = bridge._build_models(params)["model_day"]
+    rate_fn = model.rate_log10_full_integral if full_on else model.rate_log10
+    expected = 10. ** float(rate_fn(10, np.array([N_fix]), np.array([cadence]),
+        q_min=params["qmin"], D_min_cm=params["Dmin_cm"])[0])
+    for axis in ("q", "D"):
+        assert payload[f"qdview_total_rate_{axis}"] == pytest.approx(expected, rel=1e-10)
+        assert payload[f"qdview_R{axis}_cum_flat"][0] == pytest.approx(expected, rel=1e-10)
 
 
 @pytest.mark.parametrize("full_on", [False, True])
@@ -194,17 +171,15 @@ def test_qdview_differential_integrates_to_cumulative(full_on):
     Rq_diff = np.asarray(payload["qdview_Rq_diff_flat"], dtype=float)
     Rq_cum0 = float(payload["qdview_Rq_cum_flat"][0])
     integ_q = float(np.trapezoid(Rq_diff, q_grid))
-    # Coarser tolerance for dominant-term: the 150-point view grid can miss
-    # the q_max cliff. 2% is enough to catch the (3/2) factor; the cliff
-    # rounding adds extra noise to dominant-term.
-    tol = 5e-3 if full_on else 2e-2
+    # Both views now resolve cuts and horizons explicitly.
+    tol = 3e-3
     assert math.isclose(integ_q, Rq_cum0, rel_tol=tol)
 
     D_grid_Gpc = np.asarray(payload["qdview_D_grid_Gpc_flat"], dtype=float)
     RD_diff    = np.asarray(payload["qdview_RD_diff_flat"], dtype=float)
     RD_cum0    = float(payload["qdview_RD_cum_flat"][0])
     integ_D = float(np.trapezoid(RD_diff, D_grid_Gpc))
-    tol_D = 2e-2 if full_on else 3e-2
+    tol_D = 3e-3
     assert math.isclose(integ_D, RD_cum0, rel_tol=tol_D)
 
 

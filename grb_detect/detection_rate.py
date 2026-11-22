@@ -39,6 +39,7 @@ from .pls import PLSG, PLSModel
 from .survey import N_exp_max, exposure_time_s, is_strategy_physical, limiting_flux_Jy, sky_fraction
 from .scale_free_lf import PowerLawLuminosityFunction
 from . import scale_free_lf as _scale_free
+from . import analytic_marginals as _analytic
 
 # Tolerance used to make boundary cases robust (e.g. N_exp = N_exp_max exactly)
 _REGION_BOUNDARY_EPS: float = 1e-12
@@ -328,9 +329,9 @@ class DetectionRateModel:
         """
         s_min, s_max, alpha = self._lf_s_bounds()
         C = 1.0 / float(_pow_bracket(s_min, s_max, alpha))
-        Dm = float(D_min_norm)
+        Dm = np.minimum(np.asarray(D_min_norm, dtype=float), 1.)
         g_a = np.asarray(g, dtype=float)
-        if Dm >= 1.0:
+        if np.all(Dm >= 1.0):
             # The detectability floor sits at/beyond the Euclidean wall: the
             # bracket is non-positive for every s.
             return np.zeros_like(g_a)
@@ -438,7 +439,7 @@ class DetectionRateModel:
         s_rise ≤ 0 delegates to `_lf_volume_weight`·P_fade.  Callers
         guarantee a non-degenerate LF.
         """
-        Dm = float(D_min_norm)
+        Dm = np.minimum(np.asarray(D_min_norm, dtype=float), 1.)
         W_of = volume_table if volume_table is not None else (
             lambda gg: self._lf_volume_weight(gg, Dm)
         )
@@ -475,6 +476,8 @@ class DetectionRateModel:
             V_const = (w_f / t_cad_arr) * W_of(
                 np.minimum(np.asarray(g, dtype=float), c)
             )
+            if not rise_random_start:
+                return V_const
 
             # Ramp piece (only where the ramp starts inside the horizon).
             active = c < u
@@ -588,10 +591,13 @@ class DetectionRateModel:
 
     # ---------- Core building blocks (vectorized) ----------
     def t_exp_s(self, N_exp: np.ndarray, t_cad_s: np.ndarray) -> np.ndarray:
-        """Exposure time per pointing (vectorized). Returns NaN where t_exp ≤ 0."""
+        """Exposure time per pointing; NaN for an infeasible survey strategy."""
 
         t_exp = self.instrument.f_live * t_cad_s / N_exp - self.instrument.t_overhead_s
-        return np.where(t_exp > 0, t_exp, np.nan)
+        valid = ((N_exp >= 1.0 - _REGION_BOUNDARY_EPS)
+                 & (N_exp <= N_exp_max(self.instrument) + _REGION_BOUNDARY_EPS)
+                 & (t_cad_s > 0) & (t_exp > 0) & np.isfinite(t_exp))
+        return np.where(valid, t_exp, np.nan)
 
     def F_lim_Jy(self, t_exp_s: np.ndarray) -> np.ndarray:
         """Limiting flux model F_lim ∝ t_exp^{-alpha} (vectorized)."""
@@ -1239,7 +1245,7 @@ class DetectionRateModel:
         )
         D0 = np.asarray(D_tilde_max, dtype=float) * ise
         D_eff_arr = np.asarray(D_eff, dtype=float)
-        D_min_n = float(D_min_norm)
+        D_min_n = np.asarray(D_min_norm, dtype=float)
         D_min3 = D_min_n ** 3
 
         with np.errstate(invalid="ignore", over="ignore", divide="ignore"):
@@ -1268,7 +1274,40 @@ class DetectionRateModel:
 
         return term_const + term_ramp
 
-    def rate_log10(
+    def rate_log10(self, i_det, N_exp, t_cad_s, *, q_min=0., D_min_cm=0.,
+                   s_fade=0., s_rise=0., s_mode="discrete",
+                   rise_random_start=True, fade_random_start=True,
+                   return_components=False):
+        """Rate retaining the full curved detection boundary.
+
+        Normal mode uses elementary phase integrals for single luminosity,
+        with best-case (first observation at peak) rise/fade cuts. The app's
+        scale-free LF integrates luminosity/radius analytically and angle
+        adaptively. Peak-time windows use the numerical reference instead.
+        Historical rectangle components are retained only as regime metadata.
+        """
+        selection = dict(q_min=q_min, D_min_cm=D_min_cm, s_fade=s_fade,
+                         s_rise=s_rise, s_mode=s_mode)
+        if self.win_from_peak:
+            result = self.rate_log10_full_integral(i_det, N_exp, t_cad_s,
+                rise_random_start=rise_random_start, fade_random_start=fade_random_start, **selection)
+        elif isinstance(self.lf, PowerLawLuminosityFunction):
+            result = _scale_free.log_rate(_scale_free.rate(self, i_det, N_exp, t_cad_s,
+                full_integral=False, **selection))
+        elif self.lf is not None:
+            # Finite-cutoff reference LF retains the documented historical
+            # dominant approximation; it is not selectable in the app.
+            result = self.rate_log10_dominant(i_det, N_exp, t_cad_s, **selection)
+        else:
+            result = _safe_log10(_analytic.rate(self, i_det, N_exp, t_cad_s, **selection))
+        if return_components:
+            _, components = self.rate_log10_dominant(i_det, N_exp, t_cad_s,
+                rise_random_start=rise_random_start, fade_random_start=fade_random_start,
+                return_components=True, **selection)
+            return result, components
+        return result
+
+    def rate_log10_dominant(
         self,
         i_det: int,
         N_exp: np.ndarray,
@@ -1283,7 +1322,7 @@ class DetectionRateModel:
         fade_random_start: bool = True,
         return_components: bool = False,
     ) -> np.ndarray | Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        """Compute log10 R_det for the given strategy grid.
+        """Compute the historical dominant-rectangle log10 R_det.
 
         This mirrors the   definition:
 
@@ -1337,6 +1376,10 @@ class DetectionRateModel:
 
         Notes
         -----
+        The scale-free LF integrates these rectangles over luminosity using
+        closed power moments; it does not use normal mode's numerical angle
+        integration of the full curved boundary.
+
         Under `win_from_peak` the cadence distance cap is q-dependent and no
         closed dominant-term rectangle exists, so the rate is evaluated with
         the q-integral (`rate_log10_full_integral`) internally; the component
@@ -1346,7 +1389,7 @@ class DetectionRateModel:
 
         if isinstance(self.lf, PowerLawLuminosityFunction) and not return_components:
             return _scale_free.log_rate(_scale_free.rate(self, i_det, N_exp, t_cad_s,
-                full_integral=self.win_from_peak, q_min=q_min, D_min_cm=D_min_cm,
+                full_integral=self.win_from_peak, dominant=True, q_min=q_min, D_min_cm=D_min_cm,
                 s_fade=s_fade, s_rise=s_rise, s_mode=s_mode,
                 rise_random_start=rise_random_start,
                 fade_random_start=fade_random_start))
@@ -1534,6 +1577,30 @@ class DetectionRateModel:
         if not return_components:
             return logR
 
+        # Keep the winning rectangle fixed when asking for its distribution.
+        # Re-selecting the max branch at each q/D threshold would describe a
+        # different population; the old median and plot paths also omitted
+        # the on-axis alternative entirely under strong rise selection.
+        q_selected = np.full(shape, np.nan)
+        D_selected = np.full(shape, np.nan)
+        angular_q = (q_nr_eff_1, qE_eff_III, qE_eff_II,
+                     q_nr_eff_4, qi_eff_III, qi_eff_II, q_dec_eff)
+        geometric_q = (q_nr_val, qE, qE, q_nr_val, qi, qi, q_dec_val)
+        for index, key in enumerate(("A1", "A2", "A3", "A4", "A5", "A6", "A7")):
+            qa = angular_q[index]
+            da = (1.0 if index < 3 else
+                  D_i / D_euc if index < 6 else D_eff7)
+            if s_rise_on and index < 6:
+                valid = valid_E if index < 3 else valid_i
+                angular = _ang(_q_factor(qa ** 2) * _D_factor(da ** 3), valid)
+                qo = np.minimum(np.minimum(q_dec_val, geometric_q[index]), q_s_II)
+                do = np.minimum(da, D_dec_r / D_euc)
+                onaxis = _q_factor(qo ** 2) * _D_factor(do ** 3)
+                use_onaxis = (onaxis > angular) | ~np.asarray(valid)
+                qa, da = np.where(use_onaxis, qo, qa), np.where(use_onaxis, do, da)
+            q_selected = np.where(masks[key], qa, q_selected)
+            D_selected = np.where(masks[key], da * D_euc, D_selected)
+
         components: Dict[str, np.ndarray] = {
             "t_exp_s": t_exp,
             "F_lim_Jy": F_lim,
@@ -1542,6 +1609,8 @@ class DetectionRateModel:
             "q_i": qi,
             "D_dec_cm": D_dec,
             "D_i_cm": D_i,
+            "q_selected": q_selected,
+            "D_selected_cm": D_selected,
             **masks,
         }
         return logR, components
@@ -1638,7 +1707,7 @@ class DetectionRateModel:
         """
         if isinstance(self.lf, PowerLawLuminosityFunction):
             return _scale_free.rate(self, i_det, N_exp, t_cad_s,
-                full_integral=False, return_regime=return_regime,
+                full_integral=False, dominant=True, return_regime=return_regime,
                 q_min=q_min, D_min_cm=D_min_cm, s_fade=s_fade,
                 s_rise=s_rise, s_mode=s_mode)
         s1, s2, alpha = self._lf_s_bounds()
@@ -1654,7 +1723,7 @@ class DetectionRateModel:
         if self._lf_is_degenerate(s1, s2):
             s_star = float(np.sqrt(s1 * s2))
             m = self._lf_scaled_copy(s_star)
-            logR = m.rate_log10(
+            logR = m.rate_log10_dominant(
                 i_det, N_exp_b, t_cad_b,
                 q_min=q_min, D_min_cm=D_min_cm,
                 s_fade=s_fade, s_rise=s_rise, s_mode=s_mode,
@@ -1922,6 +1991,26 @@ class DetectionRateModel:
         )
         return rid
 
+    def _q_integration_grid(self, N_q: int, q_min: float = 0.0) -> np.ndarray:
+        """Resolve the on-axis plateau and both power-law phases at any theta_j.
+
+        Uniform sampling up to q_nr missed the small-angle population for
+        narrow jets. Include zero, exact phase boundaries and the selected
+        lower limit; use logarithmic spacing in q-1 off axis.
+        """
+        qdec, qj, qnr = self.derived.q_dec, self.derived.q_j, self.derived.q_nr
+        n = max(12, int(N_q))
+        grid = np.unique(np.r_[
+            np.linspace(0., qdec, max(8, n // 8)),
+            1. + np.geomspace(qdec - 1., qj - 1., max(8, n // 2)),
+            1. + np.geomspace(qj - 1., qnr - 1., max(8, n - n // 2 - n // 8)),
+            min(max(float(q_min), 0.), qnr), qdec, qj, qnr])
+        # Include a zero-weight sliver at an excluded population boundary.
+        # All integrations then share the same cut without a half-cell leak.
+        if 0. < q_min < qnr:
+            grid = np.unique(np.r_[grid, np.nextafter(float(q_min), 0.)])
+        return grid
+
     def rate_log10_full_integral(
         self,
         i_det: int,
@@ -2042,7 +2131,7 @@ class DetectionRateModel:
         # the previous chunk's last point), so summing the per-chunk
         # trapezoids covers every q-interval exactly once — additivity of the
         # trapezoid rule over contiguous subintervals.
-        q_vals    = np.linspace(0.0, q_nr, N_q + 1)[1:]  # skip q=0 to avoid q̃=−1
+        q_vals    = self._q_integration_grid(N_q, q_min)
         ndim      = len(shape)
         grid_size = max(1, int(np.prod(shape, dtype=np.int64)))
         # The LF rise-ramp branch builds a few more concurrent (n_chunk, *shape)
@@ -2159,7 +2248,21 @@ class DetectionRateModel:
         s_rise: float = 0.0,
         s_mode: str = "discrete",
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Median q and D for the dominant-term (normal) mode.
+        """Medians of the piecewise analytic normal-mode population.
+
+        Both survival functions integrate the same curved detection region;
+        bisection inverts their closed primitives at half the total rate.
+        """
+        return _analytic.medians(self, i_det, N_exp, t_cad_s,
+            q_min=q_min, D_min_cm=D_min_cm, s_fade=s_fade,
+            s_rise=s_rise, s_mode=s_mode)
+
+    def compute_medians_dominant(self, i_det, N_exp, t_cad_s, *,
+                                q_min=0., D_min_cm=0., s_fade=0., s_rise=0., s_mode="discrete"):
+        """Historical rectangle medians, retained for reference comparisons.
+
+        The scale-free LF inverts the luminosity-weighted rectangle mixture;
+        the single-luminosity case uses the formulas below.
 
         In the dominant-term approximation, D_eff is constant within the
         integration range [q_min, q_max] for each regime, giving analytic medians:
@@ -2173,94 +2276,34 @@ class DetectionRateModel:
         substituting each regime's q_max with min(q_max, q_s,phase) — the
         best-case hard cap; the rise-rate filter (s_rise) likewise substitutes
         the raised-limit boundaries qE_r / q_ri into q_max and D_dec·η^{−1/2}
-        into A7's D_eff (per-regime descriptive form — no on-axis max-term
-        here).  The full-integral medians use the uniform-start survival
-        weights instead.
+        into A7's D_eff. The winning angular or on-axis rectangle is selected
+        with both population cuts, exactly as in the rate. Full-integral
+        medians use the joint survival weights instead.
 
         Returns
         -------
         q_med     : ndarray, same shape as broadcast(N_exp, t_cad_s)
         D_med_cm  : ndarray, median detectable distance [cm]
         """
-        N_exp   = np.asarray(N_exp,   dtype=float)
-        t_cad_s = np.asarray(t_cad_s, dtype=float)
-        shape   = np.broadcast(N_exp, t_cad_s).shape
-        N_exp_b = np.broadcast_to(N_exp,   shape)
-        t_cad_b = np.broadcast_to(t_cad_s, shape)
-
-        t_exp  = self.t_exp_s(N_exp_b, t_cad_b)
-        F_lim  = self.F_lim_Jy(t_exp)
-
-        q_E    = self.q_Euc(F_lim)
-        qi     = self.q_i(i_det, t_cad_b)
-        D_i    = self.D_i(i_det, t_cad_b, F_lim)
-        D_dec  = self.D_dec(F_lim)
-
-        q_nr   = float(self.derived.q_nr)
-        q_dec  = float(self.derived.q_dec)
-        D_Euc  = self.phys.D_euc_cm
-
-        masks = self.region_masks(i_det, N_exp_b, t_cad_b, include_unphysical=False)
-
-        # Fading-rate q-caps (per phase). +∞ when bypassed → minima below are no-ops.
-        q_s_II, q_s_III = self._q_s_fading_caps(i_det, t_cad_b, s_fade, s_mode)
-
-        # Rise-rate boundaries at the raised limit (see `rate_log10`).
-        if float(s_rise) > 0.0:
-            eta, ise = self._rise_eta(t_cad_b, s_rise)
-            with np.errstate(over="ignore", invalid="ignore"):
-                qE_r = self.q_Euc(eta * F_lim)
-                q_ri = self.q_Euc(eta * F_lim * (D_i / D_Euc) ** 2)
-            D_dec_r = D_dec * ise
-        else:
-            qE_r = q_ri = np.inf
-            D_dec_r = np.inf
-
-        # Effective q_max per regime (geometric bound ∧ phase-mapped fading cap
-        # ∧ rise boundary; r1/r4 split the shared q_nr cap on the rise side).
-        q_nr_III_eff_1 = np.minimum(np.minimum(q_nr, q_s_III), qE_r)
-        q_nr_III_eff_4 = np.minimum(np.minimum(q_nr, q_s_III), q_ri)
-        qE_III_eff     = np.minimum(np.minimum(q_E,  q_s_III), qE_r)
-        qE_II_eff      = np.minimum(np.minimum(q_E,  q_s_II),  qE_r)
-        qi_III_eff     = np.minimum(np.minimum(qi,   q_s_III), q_ri)
-        qi_II_eff      = np.minimum(np.minimum(qi,   q_s_II),  q_ri)
-        q_dec_eff      = np.minimum(q_dec, q_s_II)
-
-        # q_max: upper integration limit per regime
-        q_max = np.full(shape, np.nan, dtype=float)
-        q_max = np.where(masks["A1"], q_nr_III_eff_1, q_max)
-        q_max = np.where(masks["A2"], qE_III_eff,     q_max)
-        q_max = np.where(masks["A3"], qE_II_eff,      q_max)
-        q_max = np.where(masks["A4"], q_nr_III_eff_4, q_max)
-        q_max = np.where(masks["A5"], qi_III_eff,     q_max)
-        q_max = np.where(masks["A6"], qi_II_eff,      q_max)
-        q_max = np.where(masks["A7"], q_dec_eff,      q_max)
-
-        # D_eff_const: constant effective distance per regime
-        D_eff_const = np.full(shape, np.nan, dtype=float)
-        D_eff_const = np.where(masks["A1"] | masks["A2"] | masks["A3"], D_Euc,  D_eff_const)
-        D_eff_const = np.where(masks["A4"] | masks["A5"] | masks["A6"], D_i,   D_eff_const)
-        D_eff_const = np.where(masks["A7"], np.minimum(np.minimum(D_dec, D_i), D_dec_r), D_eff_const)
-
-        # p(q) ∝ q on [q_min, q_max] → median q² = (q_max² + q_min²)/2.
-        # p(D) ∝ D² on [D_min, D_eff_const] → median D³ = (D_eff_const³ + D_min³)/2.
-        # Cells where the filter excludes all weight (q_max² ≤ q_min² or
-        # D_eff_const³ ≤ D_min³) → NaN for both medians.
-        q_min_sq = float(q_min) ** 2
-        D_min_cm_f = float(D_min_cm)
-        D_min_cubed = D_min_cm_f ** 3
-
-        q_max_sq         = q_max ** 2
-        D_eff_const_cubed = D_eff_const ** 3
-
-        zero_weight = (q_max_sq <= q_min_sq) | (D_eff_const_cubed <= D_min_cubed)
-        q_med    = np.where(zero_weight, np.nan,
-                            np.sqrt((q_max_sq + q_min_sq) / 2.0))
-        D_med_cm = np.where(zero_weight, np.nan,
-                            ((D_eff_const_cubed + D_min_cubed) / 2.0) ** (1.0 / 3.0))
-
-        invalid  = ~np.isfinite(t_exp) | (t_exp <= 0)
-        return np.where(invalid, np.nan, q_med), np.where(invalid, np.nan, D_med_cm)
+        if isinstance(self.lf, PowerLawLuminosityFunction):
+            # Invert the luminosity-weighted rectangle mixture, rather than
+            # the fiducial burst's rectangle. Peak windows keep their existing
+            # full-integral fallback, as in the historical rate wrapper.
+            return _scale_free.medians(self, i_det, N_exp, t_cad_s,
+                full_integral=self.win_from_peak, dominant=True,
+                q_min=q_min, D_min_cm=D_min_cm, s_fade=s_fade,
+                s_rise=s_rise, s_mode=s_mode)
+        _, components = self.rate_log10_dominant(
+            i_det, N_exp, t_cad_s, q_min=q_min, D_min_cm=D_min_cm,
+            s_fade=s_fade, s_rise=s_rise, s_mode=s_mode,
+            return_components=True)
+        qmax = components["q_selected"]
+        Dmax = components["D_selected_cm"]
+        valid = (np.isfinite(components["t_exp_s"])
+                 & (components["t_exp_s"] > 0)
+                 & (qmax > q_min) & (Dmax > D_min_cm))
+        return (np.where(valid, np.sqrt((qmax**2 + q_min**2) / 2), np.nan),
+                np.where(valid, np.cbrt((Dmax**3 + D_min_cm**3) / 2), np.nan))
 
     def compute_medians_numerical(
         self,
@@ -2320,7 +2363,7 @@ class DetectionRateModel:
         D_tilde_dec = self.D_dec(F_lim) / D_Euc
 
         # q grid — same construction as rate_log10_full_integral
-        q_vals = np.linspace(0.0, q_nr, N_q + 1)[1:]
+        q_vals = self._q_integration_grid(N_q, q_min)
         ndim   = len(shape)
         q_g    = q_vals.reshape((-1,) + (1,) * ndim)
         qt_g   = np.maximum(q_g - 1.0, 0.0)
@@ -2406,11 +2449,40 @@ class DetectionRateModel:
                 fade_random_start=fade_random_start,
             )
         w_q        = np.where(q_keep_mask, q_g * V_w, 0.0)                   # (N_q, *shape)
-        cumsum_q   = np.cumsum(w_q, axis=0)
-        total_q    = cumsum_q[-1:] + 1e-300
-        idx_q      = np.argmax(cumsum_q / total_q >= 0.5, axis=0)            # (*shape)
-        has_weight = (cumsum_q[-1] > 1e-290)
-        q_med      = np.where(has_weight, q_vals[idx_q], np.nan)
+        dq_g = np.diff(q_vals).reshape((-1,) + (1,) * ndim)
+        cells = 0.5 * (w_q[:-1] + w_q[1:]) * dq_g
+        cumulative = np.concatenate([np.zeros_like(w_q[:1]), np.cumsum(cells, axis=0)])
+        total = cumulative[-1]
+        has_weight = total > 0
+        idx = np.clip(np.sum(cumulative < total / 2, axis=0) - 1, 0, len(q_vals) - 2)
+        def take(values, indices):
+            return np.take_along_axis(values, indices[np.newaxis, ...], axis=0)[0]
+        area = np.maximum(total / 2 - take(cumulative, idx), 0.)
+        left = take(w_q, idx)
+        slope = (take(w_q, idx + 1) - left) / (q_vals[idx + 1] - q_vals[idx])
+        denominator = left + np.sqrt(np.maximum(left**2 + 2 * slope * area, 0.))
+        offset = np.divide(2 * area, denominator, out=np.zeros_like(area), where=denominator > 0)
+        q_med = np.where(has_weight, q_vals[idx] + offset, np.nan)
+
+        if not lf_on_m:
+            # Invert the analytically integrated radial volume. A 100-bin
+            # distance histogram quantized the median and could miss a thin
+            # selected shell. This uses exactly the rate's q quadrature.
+            lo = np.full(shape, D_min_norm, dtype=float)
+            hi = np.maximum(np.max(D_eff, axis=0), lo)
+            for _ in range(28):
+                mid = (lo + hi) / 2
+                volume = self._weighted_D_volume(
+                    q_g, D_tilde_max, D_eff, mid, i_det, t_cad_b,
+                    s_fade, s_rise, s_mode,
+                    rise_random_start=rise_random_start,
+                    fade_random_start=fade_random_start)
+                survival = np.trapezoid(np.where(q_keep_mask, q_g * volume, 0.), q_vals, axis=0)
+                lo = np.where(survival > total / 2, mid, lo)
+                hi = np.where(survival > total / 2, hi, mid)
+            valid = has_weight & np.isfinite(t_exp) & (t_exp > 0)
+            return (np.where(valid, q_med, np.nan),
+                    np.where(valid, (lo + hi) / 2 * D_Euc, np.nan))
 
         # ── Median D ──────────────────────────────────────────────────────────
         # p(D) ∝ D² · ∫_{q_min}^{q_nr} q · 1{D_eff(q) ≥ D} · w_joint(q, D̃) dq,
@@ -2437,13 +2509,11 @@ class DetectionRateModel:
 
         # Q_sq_eff[j] = 2·∫ q · 1{D_eff_norm ≥ d_j} · 1{q ≥ q_min} · w_joint dq.
         # (twice the integral so the semantic matches the original Q² − q_min²).
-        # Trapezoid coefficients for the uniform q-grid: np.trapezoid weights the
-        # endpoints by 0.5·Δq and the interior by Δq, so applying them once turns
-        # each masked integral into a plain weighted sum over q-points.
-        dq       = (q_vals[1] - q_vals[0]) if q_vals.size > 1 else 1.0
-        trap_c   = np.full(q_vals.shape, dq, dtype=float)
-        trap_c[0]  *= 0.5
-        trap_c[-1] *= 0.5
+        # Nonuniform trapezoid weights turn each masked integral into a
+        # weighted sum over the same phase-resolving q-points as the rate.
+        trap_c = np.zeros(q_vals.shape, dtype=float)
+        trap_c[:-1] += np.diff(q_vals) / 2
+        trap_c[1:] += np.diff(q_vals) / 2
         trap_c   = trap_c.reshape((-1,) + (1,) * ndim)                        # (N_q, 1, …)
 
         if float(s_rise) <= 0.0 and not lf_on_m:
@@ -2628,12 +2698,13 @@ class DetectionRateModel:
         N_exp: float,
         t_cad_s: float,
         N_q: int,
+        q_min: float = 0.0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
         """Helper for dR/dq, dR/dD: scalar-input D_eff(q) profile.
 
         Returns
         -------
-        q_vals     : (N_q,)            — q grid on (0, q_nr].
+        q_vals     : (n,)              — nonuniform grid on [0, q_nr].
         D_eff_norm : (N_q,)            — D̃_eff(q) = D_eff(q) / D_Euc (walled).
         D_tilde_max: (N_q,)            — flux-limited D̃_max(q) profile (for the
                                          rise-filter weights).
@@ -2646,6 +2717,7 @@ class DetectionRateModel:
         """
         # Several model methods (F_lim_Jy, D_i, D_dec) use boolean array
         # indexing internally — wrap the scalar inputs in 1-element arrays.
+        q_vals = self._q_integration_grid(N_q, q_min)
         N_arr  = np.array([float(N_exp)])
         t_arr  = np.array([float(t_cad_s)])
 
@@ -2653,10 +2725,10 @@ class DetectionRateModel:
         t_exp     = float(t_exp_arr[0])
         if not np.isfinite(t_exp) or t_exp <= 0:
             return (
-                np.linspace(0.0, float(self.derived.q_nr), N_q + 1)[1:],
-                np.full(N_q, np.nan),
-                np.full(N_q, np.nan),
-                np.full(N_q, np.nan),
+                q_vals,
+                np.full(q_vals.shape, np.nan),
+                np.full(q_vals.shape, np.nan),
+                np.full(q_vals.shape, np.nan),
                 float("nan"),
                 float("nan"),
             )
@@ -2678,7 +2750,6 @@ class DetectionRateModel:
         D_dec_arr   = self.D_dec(F_lim_arr)
         D_tilde_dec = float(D_dec_arr[0]) / D_Euc
 
-        q_vals = np.linspace(0.0, q_nr, N_q + 1)[1:]
         qt_g   = np.maximum(q_vals - 1.0, 0.0)
 
         # Cadence distance cap: q-dependent (N_q,) profile under win_from_peak,
@@ -2728,8 +2799,8 @@ class DetectionRateModel:
 
         Returns
         -------
-        q_vals : (N_q,)  — q grid on (0, q_nr].
-        dR_dq  : (N_q,)  — yr⁻¹ per unit q.  All-NaN if the strategy is
+        q_vals : (n,)  — phase-resolving grid on [0, q_nr], n approximately N_q.
+        dR_dq  : (n,)  — yr⁻¹ per unit q.  All-NaN if the strategy is
                            t_exp-invalid (e.g. f_live · t_cad / N_exp ≤ t_overhead).
 
         Math:
@@ -2748,10 +2819,10 @@ class DetectionRateModel:
             return q_values, result["dR_dq"]
 
         q_vals, D_eff_norm, D_tilde_max, g_unc, prefactor, t_exp = self._D_eff_q_profile_scalar(
-            i_det, N_exp, t_cad_s, N_q
+            i_det, N_exp, t_cad_s, N_q, q_min
         )
         if not np.isfinite(t_exp):
-            return q_vals, np.full(N_q, np.nan)
+            return q_vals, np.full(q_vals.shape, np.nan)
 
         D_min_norm = float(D_min_cm) / self.phys.D_euc_cm
         keep       = q_vals >= float(q_min)
@@ -2838,7 +2909,7 @@ class DetectionRateModel:
         D_grid_cm = np.linspace(0.0, D_Euc, N_D)
 
         q_vals, D_eff_norm, D_tilde_max, g_unc, prefactor, t_exp = self._D_eff_q_profile_scalar(
-            i_det, N_exp, t_cad_s, N_q
+            i_det, N_exp, t_cad_s, N_q, q_min
         )
         if not np.isfinite(t_exp):
             return D_grid_cm, np.full(N_D, np.nan)
@@ -2921,14 +2992,14 @@ class DetectionRateModel:
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return (q_med, D_med_cm) for the selected calculation mode.
 
-        An unbounded LF uses its fixed rectangle mixture when full_integral
-        is false, and the full selected population when true. The bounded
+        An unbounded LF uses the curved detection region in both modes,
+        with best-case filters when full_integral is false. The bounded
         reference LF retains its historical full-integral median behavior.
 
         Under `win_from_peak`, the q-dependent window selects full integration.
         The bounded reference LF also retains numerical mixture medians rather
         than averages of component medians. Random-start flags are applied by
-        the full-integral selection; approximate rectangles use hard cuts.
+        the full-integral selection; normal-mode phase integrals use hard cuts.
         """
         if isinstance(self.lf, PowerLawLuminosityFunction):
             return _scale_free.medians(self, i_det, N_exp, t_cad_s,
@@ -2959,8 +3030,8 @@ class DetectionRateModel:
                          q_values=None, D_values_cm=None, **selection):
         """Selected scale-free LF population: scalar-strategy CDFs and densities.
 
-        Approximate-mode queries intersect the fixed base rectangle selection;
-        exact-mode queries use the full angular integral. Densities are per
+        Both modes retain the curved boundary; normal mode uses best-case
+        selection and exact mode applies its selected refinements. Densities are per
         unit q and per cm, and survival functions include both sidebar cuts.
         """
         if not isinstance(self.lf, PowerLawLuminosityFunction):

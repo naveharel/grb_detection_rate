@@ -24,15 +24,14 @@
       <option value="none" disabled selected>— Presets —</option>
       <option value="ztf_public">ZTF public</option>
       <option value="ztf_hc">ZTF high-cadence</option>
-      <option value="rubin">Rubin LSST</option>
     </select>
     <button class="nav-btn" id="export-btn" title="Download surface as CSV">⬇ CSV</button>
     <div class="view-controls">
       <button class="view-btn active" data-tab="3d" title="3D surface view">3D</button>
       <button class="view-btn" data-tab="nslice" title="R vs N_exp at fixed t_cad">N<sub>exp</sub> slice</button>
       <button class="view-btn" data-tab="tslice" title="R vs t_cad at fixed N_exp">t<sub>cad</sub> slice</button>
-      <button class="view-btn" data-tab="qview" title="R vs viewing-angle parameter q at fixed strategy">R(q)</button>
-      <button class="view-btn" data-tab="dview" title="R vs source distance D at fixed strategy">R(D)</button>
+      <button class="view-btn" data-tab="qview" title="R vs viewing-angle parameter q at fixed strategy">R<sub>det</sub>(q)</button>
+      <button class="view-btn" data-tab="dview" title="R vs source distance D at fixed strategy">R<sub>det</sub>(D)</button>
     </div>
     <button class="nav-btn" id="theme-toggle">☾ Dark</button>
   </div>
@@ -275,7 +274,7 @@
     <div class="param-group-label" style="margin-top:10px">Luminosity function</div>
     <div class="param-block">
       <div class="param-row">
-        <label class="param-label" for="lf_alpha_slider" title="Power-law slope per unit luminosity: dℛ/dL ∝ L^α. A finite detected rate requires −2.5 < α < −1.">α</label>
+        <label class="param-label" for="lf_alpha_slider" title="Without bounds, L > 0 and −5/2 < α < −1; the total intrinsic rate and population median are undefined.">α</label>
         <input type="number" id="lf_alpha_input" class="param-input" min="-2.49" max="-1.01" step="0.001" value="-2">
       </div>
       %%SLIDER_LF_ALPHA%%
@@ -286,6 +285,22 @@
         <input type="number" id="lf_norm_log_input" class="param-input" min="-3" max="3" step="0.05" value="0">
       </div>
       %%SLIDER_LF_NORM_LOG%%
+    </div>
+    <div id="lf-bounds-block" style="display:none">
+      <div class="param-block">
+        <div class="param-row">
+          <label class="param-label" for="lf_lmin_log_slider" title="Base-10 logarithm of the minimum spectral luminosity L_ν(t_dec).">log L<sub>min</sub> [erg s⁻¹ Hz⁻¹]</label>
+          <input type="number" id="lf_lmin_log_input" class="param-input" min="10" max="60" step="0.01" value="28">
+        </div>
+        %%SLIDER_LF_LMIN_LOG%%
+      </div>
+      <div class="param-block">
+        <div class="param-row">
+          <label class="param-label" for="lf_lmax_log_slider" title="Base-10 logarithm of the maximum spectral luminosity L_ν(t_dec).">log L<sub>max</sub> [erg s⁻¹ Hz⁻¹]</label>
+          <input type="number" id="lf_lmax_log_input" class="param-input" min="10" max="60" step="0.01" value="36">
+        </div>
+        %%SLIDER_LF_LMAX_LOG%%
+      </div>
     </div>
     <p class="toggle-hint lf-definition">L ≡ L<sub>ν</sub>(t<sub>dec</sub>) at the selected observing band.<br>L<sub>ref</sub> = 10<sup>32</sup> erg s⁻¹ Hz⁻¹.</p>
   </div>
@@ -319,7 +334,7 @@
     </label>
     <span class="switch-label" onclick="document.getElementById('full-integral-switch').click()">Exact rate mode</span>
   </div>
-  <p class="toggle-hint">Integrates the rate over viewing angle. With this off, the rate uses the dominant-term approximation.</p>
+  <p class="toggle-hint">Uses numerical integration and enables the peak-time and random-start refinements below.</p>
   <div class="sub-toggle-group" id="exact-mode-subs">
     <div class="param-switch-row">
       <label class="toggle-switch" for="win-tp-switch">
@@ -369,7 +384,17 @@
     </label>
     <span class="switch-label" onclick="document.getElementById('lf-switch').click()">Luminosity function</span>
   </div>
-  <p class="toggle-hint">Uses dℛ/dL = (𝒜/L<sub>ref</sub>)(L/L<sub>ref</sub>)<sup>α</sup> for L &gt; 0, where L ≡ L<sub>ν</sub>(t<sub>dec</sub>). The detected rate is finite for −5/2 &lt; α &lt; −1; the total intrinsic rate and population median are undefined. 𝒜 replaces ℛ. The frequency, electron and magnetic energy fractions, and luminosity override are inactive because the luminosity function specifies the spectral luminosity.</p>
+  <p class="toggle-hint">Uses dℛ/dL = (𝒜/L<sub>ref</sub>)(L/L<sub>ref</sub>)<sup>α</sup>, where L ≡ L<sub>ν</sub>(t<sub>dec</sub>). Without bounds, L &gt; 0 and −5/2 &lt; α &lt; −1; the total intrinsic rate and population median are undefined. 𝒜 replaces ℛ. The frequency, electron and magnetic energy fractions, and luminosity override are inactive because the luminosity function specifies the spectral luminosity.</p>
+  <div class="sub-toggle-group" id="lf-mode-subs">
+    <div class="param-switch-row">
+      <label class="toggle-switch" for="lf-bounded-switch">
+        <input type="checkbox" id="lf-bounded-switch">
+        <span class="toggle-track"><span class="toggle-thumb"></span></span>
+      </label>
+      <span class="switch-label" onclick="document.getElementById('lf-bounded-switch').click()">Bounded luminosity function</span>
+    </div>
+    <p class="toggle-hint">Restricts the same luminosity function to L<sub>min</sub> ≤ L ≤ L<sub>max</sub>, keeping 𝒜 fixed. Set the bounds in Parameters.</p>
+  </div>
 </div>
 </details>
 
@@ -412,15 +437,19 @@
     <div class="slice-ctrl">
       <span class="slice-ctrl-label">Fixed t<sub>cad</sub></span>
       <div class="slice-pos-slider">%%SLIDER_QDVIEW_TFIX%%</div>
-      <span class="slice-pos-value" id="qdview-tfix-value">1 day</span>
+      <div class="qdview-cadence-readout">
+        <span class="slice-pos-value" id="qdview-tfix-value">1 day</span>
+        <span id="qdview-optical-status" hidden></span>
+      </div>
     </div>
     <div class="slice-ctrl mode-ctrl">
       <span class="slice-ctrl-label">View</span>
       <div class="mode-toggle" id="qdview-mode-toggle">
-        <button class="mode-btn" data-mode="cum">Cumulative</button>
-        <button class="mode-btn active" data-mode="diff">Differential</button>
+        <button class="mode-btn active" data-mode="cum">Cumulative</button>
+        <button class="mode-btn" data-mode="diff">Differential</button>
       </div>
     </div>
+    <div class="qdview-note" id="qdview-lf-note" hidden>D<sub>i</sub> depends on luminosity; no single D<sub>i</sub> is shown.</div>
   </div>
 </main>
 

@@ -7,6 +7,44 @@ every equation has been independently validated. Recheck code and Git state when
 using it. The user authorized saving important findings for future sessions.
 Update confirmed facts as work changes; keep unresolved issues explicit.
 
+### Current analytic-integration follow-up (2026-11-21)
+
+The normal app mode now retains the full curved detectable region, replacing
+the dominant rectangle in rates, surfaces, slices, medians, and both q/D views.
+This was explicitly approved for the whole app. The dated descriptions of
+normal-mode rectangles below record the earlier implementation.
+See [analytic_marginals_summary.md](analytic_marginals_summary.md) for the
+piecewise equations and comparison, and [analytic_marginals.md](analytic_marginals.md)
+for the derivation and selection details.
+
+`grb_detect/analytic_marginals.py` evaluates single-luminosity hard-window
+integrals analytically, including both population cuts and deterministic
+rise/fade selection. The scale-free LF retains the curved angular population:
+luminosity and distance integrate analytically, angle by adaptive quadrature.
+Exact mode keeps its numerical integration and independently selected peak-time
+and random-start refinements. Compare the two modes with these refinements off
+when testing integration alone. Historical single-L and scale-free LF rectangle
+rates/medians remain under the explicitly named `rate_log10_dominant` and
+`compute_medians_dominant` methods. The historical normalized bounded LF remains
+a reference API; the app also offers finite bounds on its current intensity
+(see the 2026-11-22 update below).
+
+At the current UI physics defaults without cuts, normal public/HC rates are
+48.9667376317/49.5351084442 per year, versus matched 8000-angle Exact values
+48.9667393876/49.5351130886. The seven-regime comparison has maximum relative
+total difference 4.18e-7. Full native checks passed 642 tests with one existing
+skip; 19 live-browser tests passed. Follow-up edge/reference checks and final
+artifact synchronization are recorded in [qd_view_audit.md](qd_view_audit.md).
+
+Reference-line follow-up: q/D tabs also show `q_Euc`, `D_dec`, `D_j`, and
+`D_nr`, using the selected strategy's nominal flux limit. At the user's request
+the axes include all these scales directly, without an additional range toggle;
+this supersedes the earlier distance-only focus when a reference lies outside
+it. The rates still cover the original physical population. Luminosity-dependent
+reference scales are omitted for the LF. The cadence readout now identifies
+within-night versus integer-day optical strategies; excluded optical cadences
+show an explicit empty-state message. No rate or optical-validity rule changed.
+
 ## Purpose and source map
 
 The product is an interactive analytic model of serendipitous GRB afterglow
@@ -216,7 +254,24 @@ The earlier standalone bounded-LF manuscript remains a separate reference.
 `make_finite_cutoff_rate_model` is the explicit Python reference constructor
 for bounded comparisons; its luminosity remains nu L_nu(1 day), so convert
 bounds and differential normalization before comparing it with the app model.
-The app exposes no bounded-LF controls.
+Updated 2026-11-22: Settings now nests **Bounded luminosity function** under
+the LF switch, off by default and styled like the Exact-mode suboptions.
+It reveals log L_min/log L_max in Parameters (defaults 28/36, range 10–60,
+step 0.01), in the same L_nu(t_dec) spectral units as the unbounded intensity.
+The bridge/factory accept `lf_bounded`, `lf_log10_L_min`, `lf_log10_L_max`.
+Bounds retain fixed A and alpha, without renormalizing the intrinsic density.
+`bounded_lf.py` converts to the existing finite-LF primitives internally,
+then uses adaptive angular quadrature and consistent selected-population
+CDFs/medians. Normal mode retains the curved boundary with hard filters;
+Exact honors the selected peak-time/random-start refinements. The older
+`make_finite_cutoff_rate_model` API keeps its historical units and behavior.
+Both app LF options retain the existing alpha control range.
+
+`tests/test_bounded_app_lf.py` compares actual rates, medians and survival curves
+against the unbounded implementation with widened bounds, including cuts and
+Exact refinements. A numerical scan is in `output/bounded_lf_limit_check.json`.
+Near alpha=-2.5 or -1, even the widest UI bounds need not approximate the
+unbounded limit closely: endpoint convergence is very slow.
 
 The new `scale_free_lf.py` kernels integrate luminosity analytically from
 zero to infinity. Exact mode also integrates distance analytically and uses
@@ -266,7 +321,7 @@ physics error. The LF's luminosity variable remains L_nu(t_dec).
 
 ## Build, browser, and figure contracts
 
-`build_standalone.py` embeds eight engine files plus the bridge as a base64 zip,
+`build_standalone.py` embeds the engine files plus the bridge as a base64 zip,
 then combines template, CSS, JS, and slider markup. The checked-in HTML must
 accompany relevant source changes. It loads Pyodide 0.27.0, Plotly 2.35.2, and
 fonts from CDNs: a cold start requires network access. “Standalone” does not
@@ -317,6 +372,23 @@ window defaults; it does not automatically reproduce the bridge's i-minus-one
 window or subday optical behavior. Existing paper figures explicitly use
 ZTF_PUBLIC_LEGACY, retaining their historical two-day setup. Current preset
 metadata includes the effective window and visits per window.
+
+## Distribution-view audit (2026-11-21)
+
+See [qd_view_audit.md](qd_view_audit.md) for current contracts and verification.
+R(q)/R(D) now include both population cuts, use true selected-population totals,
+and display computed medians. The old distance histogram/resampling mismatch
+and strong-rise dominant-median mismatch are fixed. Shared angle quadrature
+resolves phase boundaries and q = 0; single-L distance medians invert the
+analytic weighted volume. Survey-area feasibility applies in Exact mode too.
+ZTF presets initialize the distribution and slice strategy controls at their
+exact observing-block points. Cumulative is the default; distribution and slice
+references are labeled directly beside their lines. Cadence scales are pink,
+leaving gold for optima. R(D) trims its nearly flat low-distance tail while
+preserving full normalization and median visibility. Slice captions sit above
+the plotting area, and regime colors follow the sidebar toggle. Rubin has been
+removed at the user's request.
+The dated numerical failure below is historical, superseded by this audit.
 
 ## Review findings for follow-up
 

@@ -106,7 +106,8 @@ def test_qdview_discloses_faint_end_mass_below_plot_range():
     distance = payload["qdview_D_grid_Gpc_flat"][0]
     expected_fraction = (distance/params["D_euc_gpc"])**0.02
     assert payload["qdview_D_below_plot_fraction"] == pytest.approx(expected_fraction, rel=1e-7)
-    assert payload["qdview_D_below_plot_fraction"] > 0.8
+    assert 0.4 < payload["qdview_D_below_plot_fraction"] < 0.5
+    assert distance < payload["qdview_D_med_Gpc"]
     assert payload["qdview_RD_cum_flat"][0]/payload["qdview_total_rate_D"] == pytest.approx(
         1-expected_fraction, rel=1e-7)
 

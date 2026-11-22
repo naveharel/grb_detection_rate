@@ -140,10 +140,10 @@ def _analytic_unfiltered_rate(model: DetectionRateModel, regime: str, N: float, 
 
 
 def test_B01_unfiltered_dominant_identity(model, strategy_grid):
-    """rate_log10(q_min=0,D_min_cm=0) matches the closed-form unfiltered rate per regime."""
+    """The explicit historical rectangle API retains the thesis leading term."""
     N, T = strategy_grid
     i_det = 3  # exposes A2, A3, A4, A5
-    R_filtered = model.rate_log10(i_det, N, T, q_min=0.0, D_min_cm=0.0)
+    R_filtered = model.rate_log10_dominant(i_det, N, T, q_min=0.0, D_min_cm=0.0)
     masks = model.region_masks(i_det, N, T)
 
     checked = 0
@@ -235,7 +235,7 @@ def test_B04_Dmin_beyond_DEuc_zeros_A1_A2_A3(deep_model, strategy_grid):
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("mode", ["dominant", "full"])
+@pytest.mark.parametrize("mode", ["analytic", "full"])
 def test_B05_monotone_decreasing_in_qmin(model, strategy_grid, mode):
     """log10 R is non-increasing as q_min is swept from 0 -> q_nr at multiple cells."""
     N, T = strategy_grid
@@ -255,7 +255,7 @@ def test_B05_monotone_decreasing_in_qmin(model, strategy_grid, mode):
     for name, Nv, tv in cells:
         rates = []
         for q in q_sweep:
-            if mode == "dominant":
+            if mode == "analytic":
                 r = model.rate_log10(i_det, np.array([Nv]), np.array([tv]), q_min=q, D_min_cm=0.0)
             else:
                 r = model.rate_log10_full_integral(
@@ -278,7 +278,7 @@ def test_B05_monotone_decreasing_in_qmin(model, strategy_grid, mode):
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("mode", ["dominant", "full"])
+@pytest.mark.parametrize("mode", ["analytic", "full"])
 def test_B06_monotone_decreasing_in_Dmin(model, strategy_grid, mode):
     """log10 R is non-increasing as D_min is swept from 0 -> D_Euc."""
     N, T = strategy_grid
@@ -297,7 +297,7 @@ def test_B06_monotone_decreasing_in_Dmin(model, strategy_grid, mode):
     for name, Nv, tv in cells:
         rates = []
         for D in D_sweep:
-            if mode == "dominant":
+            if mode == "analytic":
                 r = model.rate_log10(i_det, np.array([Nv]), np.array([tv]), q_min=0.0, D_min_cm=D)
             else:
                 r = model.rate_log10_full_integral(
@@ -314,13 +314,13 @@ def test_B06_monotone_decreasing_in_Dmin(model, strategy_grid, mode):
 
 
 # --------------------------------------------------------------------------- #
-# B.7 - Dominant vs full-integral at A1 (filter-on agreement)                 #
+# B.7 - Analytic vs full-integral at A1 (filter-on agreement)                 #
 # --------------------------------------------------------------------------- #
 
 
-def test_B07_dominant_vs_full_integral_at_A1(deep_model):
+def test_B07_analytic_vs_full_integral_at_A1(deep_model):
     """At A1 cells (q_max=q_nr, D_eff=D_Euc both constant in q), the full integral
-    is exactly the closed form, so it should match the dominant-term rate
+    is exactly the closed form, so it should match the analytic rate
     to <1% (log10 diff < 0.005) both unfiltered AND with a non-trivial filter.
     """
     # Pick a known A1 cell from the deep-model grid
@@ -340,16 +340,16 @@ def test_B07_dominant_vs_full_integral_at_A1(deep_model):
     D_euc = deep_model.phys.D_euc_cm
 
     for q_min, D_min in [(0.0, 0.0), (q_nr / 2, D_euc / 2)]:
-        R_dom = float(deep_model.rate_log10(
+        R_analytic = float(deep_model.rate_log10(
             i_det, np.array([Nv]), np.array([tv]), q_min=q_min, D_min_cm=D_min
         )[0])
         R_full = float(deep_model.rate_log10_full_integral(
             i_det, np.array([Nv]), np.array([tv]), q_min=q_min, D_min_cm=D_min, N_q=500
         )[0])
-        assert np.isfinite(R_dom) and np.isfinite(R_full), (
+        assert np.isfinite(R_analytic) and np.isfinite(R_full), (
             f"NaN rate at q_min={q_min}, D_min={D_min}"
         )
-        diff = abs(R_dom - R_full)
+        diff = abs(R_analytic - R_full)
         assert diff < 0.005, (
             f"A1 q_min={q_min}, D_min={D_min}: log10 disagreement {diff:.4f} exceeds 0.005"
         )
@@ -381,12 +381,16 @@ def test_B08_dominant_full_integral_disagree_in_tail_regimes(model, strategy_gri
         Nv, tv = _first_cell_in(masks, name, N, T)
         if Nv is None:
             continue
-        R_dom = float(model.rate_log10(i_det, np.array([Nv]), np.array([tv]))[0])
+        R_dom = float(model.rate_log10_dominant(i_det, np.array([Nv]), np.array([tv]))[0])
+        R_analytic = float(model.rate_log10(i_det, np.array([Nv]), np.array([tv]))[0])
         R_full = float(model.rate_log10_full_integral(
             i_det, np.array([Nv]), np.array([tv]), N_q=500
         )[0])
         if not (np.isfinite(R_dom) and np.isfinite(R_full)):
             continue
+        # The replacement analytic integral includes the tail and agrees with
+        # independent numerical q quadrature; the legacy rectangle omits it.
+        assert abs(10.**(R_analytic - R_full) - 1.) < .003, name
         # Full integral should be >= dominant (it adds the off-axis tail).
         assert R_full >= R_dom - 1e-6, (
             f"{name}: full integral ({R_full:.4f}) < dominant ({R_dom:.4f}); "
@@ -401,8 +405,8 @@ def test_B08_dominant_full_integral_disagree_in_tail_regimes(model, strategy_gri
 # --------------------------------------------------------------------------- #
 
 
-def test_B09_analytic_median_q_unfiltered(model, deep_model, strategy_grid):
-    """At unfiltered q_min=0,D_min=0: q_med = q_max/sqrt(2) per regime."""
+def test_B09_dominant_median_q_unfiltered(model, deep_model, strategy_grid):
+    """Historical rectangle medians retain q_med = q_max/sqrt(2) per regime."""
     # Test on both default and deep models to cover more regimes
     for m in (model, deep_model):
         if m is deep_model:
@@ -414,7 +418,7 @@ def test_B09_analytic_median_q_unfiltered(model, deep_model, strategy_grid):
 
         i_det = 3
         masks = m.region_masks(i_det, N_g, T_g)
-        q_med, _ = m.compute_medians_analytic(i_det, N_g, T_g, q_min=0.0, D_min_cm=0.0)
+        q_med, _ = m.compute_medians_dominant(i_det, N_g, T_g, q_min=0.0, D_min_cm=0.0)
 
         # Compute q_max per regime
         F_lim = m.F_lim_Jy(m.t_exp_s(N_g, T_g))

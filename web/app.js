@@ -44,7 +44,6 @@ const PLASMA_SCALE = [
 const PRESETS = {
   ztf_public: {i:2, f_live:0.166, A_log:-4.68, omega_exp:47,  t_oh:15, t_night:4, optical:true},
   ztf_hc:     {i:2, f_live:0.166, A_log:-4.68, omega_exp:47,  t_oh:15, t_night:6, optical:true},
-  rubin:      {i:2, f_live:0.7,  A_log:-7.0,  omega_exp:9.6, t_oh:30, optical:true},
 };
 // Map preset keys to DOM slider/switch IDs.
 const PRESET_MAP = {
@@ -75,9 +74,8 @@ let _lastData = null;
 let _currentTab = '3d';
 let _currentTheme = 'dark';
 // Unified cumulative/differential mode for R(q) and R(D). One toggle in the
-// shared big-sliders strip drives both panels; defaults to differential since
-// the cumulative view is essentially the sidebar q_min/D_min filter visualised.
-let _qdviewMode = 'diff';
+// shared big-sliders strip drives both panels.
+let _qdviewMode = 'cum';
 
 let _l1dayOverride = false;
 // L_nu(1 day) depends on theta_j when the jet break precedes one day.
@@ -108,7 +106,7 @@ document.getElementById('theme-toggle').addEventListener('click', () => {
 // ── Sidebar ────────────────────────────────────────────────────────────────
 document.getElementById('sidebar-toggle').addEventListener('click', () => {
   document.getElementById('app-sidebar').classList.toggle('open');
-  setTimeout(() => Plotly.Plots && Plotly.Plots.resize && Plotly.Plots.resize(document.getElementById('plot-' + _currentTab)), 260);
+  setTimeout(_resizeActivePlot, 260);
 });
 
 // ── Tab switching ──────────────────────────────────────────────────────────
@@ -127,6 +125,7 @@ document.querySelectorAll('.view-btn').forEach(btn => {
       else if (tab === 'tslice') renderTSlice(_lastData);
       else if (tab === 'qview') renderQView(_lastData);
       else if (tab === 'dview') renderDView(_lastData);
+      _resizeActivePlot();
     }
   });
 });
@@ -135,7 +134,7 @@ document.querySelectorAll('.view-btn').forEach(btn => {
 const SLIDER_IDS = [
   'i','flive','Alog','omegaexp','toh','omega_srv','qmin','Dmin','sfade','srise','tnight',
   'p','nu_log','Ekiso_log','n0_log','gamma0_log','thetaj','epse','epsB','deuc','rho_grb_log',
-  'lf_alpha','lf_norm_log',
+  'lf_alpha','lf_norm_log','lf_lmin_log','lf_lmax_log',
   'l1day_log',
 ];
 
@@ -181,6 +180,7 @@ function syncFromSlider(id) {
   if (id === 'flive') _updateTnightFloor();
   if (id === 'flive' || id === 'tnight') _updateTnightFloorNote();
   if (id === 'l1day_log') { _l1dayOverride = true; _updateL1dayNote(); }
+  if (id === 'lf_lmin_log' || id === 'lf_lmax_log') _syncLfBounds(id);
   if (L1DAY_FEEDER_IDS.includes(id)) _clearL1dayOverride();
   _checkPresetDrift();
   triggerUpdate();
@@ -210,6 +210,7 @@ function syncFromInput(id) {
   if (id === 'flive') _updateTnightFloor();
   if (id === 'flive' || id === 'tnight') _updateTnightFloorNote();
   if (id === 'l1day_log') { _l1dayOverride = true; _updateL1dayNote(); }
+  if (id === 'lf_lmin_log' || id === 'lf_lmax_log') _syncLfBounds(id);
   if (L1DAY_FEEDER_IDS.includes(id)) _clearL1dayOverride();
   _checkPresetDrift();
   triggerUpdate();
@@ -238,6 +239,8 @@ function _initCustomSliders() {
           .map(parseFloat).filter(v => isFinite(v))
           .sort((a, b) => a - b)
       : null;
+
+    wrap._discreteValues = discreteValues;
 
     function nearestDiscrete(v) {
       let best = discreteValues[0], bestD = Math.abs(v - best);
@@ -344,8 +347,28 @@ document.getElementById('optical-switch').addEventListener('change', function() 
 const LF_INACTIVE_IDS = ['rho_grb_log', 'nu_log', 'epse', 'epsB', 'l1day_log'];
 const LF_INACTIVE_BLOCKS = ['rho-grb-block', 'nu-block', 'epse-block', 'epsB-block', 'l1day-override-block'];
 let _lfInactiveState = null;
+function _syncLfBounds(changedId) {
+  const low = document.getElementById('lf_lmin_log_slider');
+  const high = document.getElementById('lf_lmax_log_slider');
+  // A finite interval must have positive width; keep one control step apart.
+  if (+low.value >= +high.value) {
+    if (changedId === 'lf_lmin_log') low.value = (+high.value - 0.01).toFixed(2);
+    else high.value = (+low.value + 0.01).toFixed(2);
+  }
+  [low, high].forEach(sl => {
+    document.getElementById(sl.id.replace('_slider', '_input')).value = sl.value;
+    updateSliderVisual(sl);
+  });
+}
 function _syncLfBlock() {
   const on = document.getElementById('lf-switch').checked;
+  const bounded = document.getElementById('lf-bounded-switch');
+  document.getElementById('lf-mode-subs').classList.toggle('disabled', !on);
+  bounded.disabled = !on;
+  const boundsBlock = document.getElementById('lf-bounds-block');
+  boundsBlock.style.display = on && bounded.checked ? 'block' : 'none';
+  boundsBlock.inert = !(on && bounded.checked);
+  boundsBlock.querySelectorAll('input').forEach(input => { input.disabled = !(on && bounded.checked); });
   if (on && !_lfInactiveState) {
     _lfInactiveState = {values: {}, l1dayOverride: _l1dayOverride};
     LF_INACTIVE_IDS.forEach(id => {
@@ -384,6 +407,10 @@ function _syncLfBlock() {
   updateGrbCounts();
 }
 document.getElementById('lf-switch').addEventListener('change', function() {
+  _syncLfBlock();
+  triggerUpdate();
+});
+document.getElementById('lf-bounded-switch').addEventListener('change', function() {
   _syncLfBlock();
   triggerUpdate();
 });
@@ -516,6 +543,27 @@ function _setSliderValue(id, val) {
   if (inp) inp.value = val;
   if (sl) updateSliderVisual(sl);
 }
+
+function _setStrategySliders(n, seconds) {
+  for (const [id, value] of [
+    ['tslice-nfix-slider', n], ['qdview-nfix-slider', n],
+    ['nslice-tfix-slider', seconds], ['qdview-tfix-slider', seconds],
+  ]) {
+    if (!(value > 0) || !isFinite(value)) continue;
+    const sl = document.getElementById(id);
+    const wrap = sl.closest('.cs-wrap');
+    const log = Math.log10(value);
+    const stops = wrap._discreteValues;
+    if (stops && !stops.some(x => Math.abs(x - log) < 1e-12)) {
+      stops.push(log); stops.sort((a, b) => a - b);
+      wrap.dataset.discreteValues = stops.join(',');
+    }
+    sl.value = log;
+    updateSliderVisual(sl);
+  }
+  updateNsliceTfixDisplay(); updateTsliceNfixDisplay();
+  updateQdviewNfixDisplay(); updateQdviewTfixDisplay();
+}
 document.getElementById('preset-select').addEventListener('change', function() {
   const key = this.value;
   if (!key || !PRESETS[key]) return;
@@ -536,6 +584,12 @@ document.getElementById('preset-select').addEventListener('change', function() {
   _presetApplying = false;
   updateGrbCounts();
   _updateTnightFloor();
+  if (key === 'ztf_public' || key === 'ztf_hc') {
+    const nmax = Math.floor(Number(document.getElementById('omega_srv_slider').value) / p.omega_exp);
+    const n = Math.min(nmax, key === 'ztf_public' ? 160 : 53);
+    _setStrategySliders(n, 0.98 * p.t_night * 3600 / (key === 'ztf_public' ? 2 : 6));
+  }
+  updateMagDisplay(); updateNexpMaxDisplay();
   _l1dayOverride = false; _updateL1dayNote();  // Presets return to the calculated luminosity.
   triggerUpdate();
 });
@@ -623,6 +677,9 @@ function readParams() {
     lf_on:           b('lf-switch'),
     lf_alpha:        v('lf_alpha_slider'),
     lf_log10_A:      v('lf_norm_log_slider'),
+    lf_bounded:      b('lf-switch') && b('lf-bounded-switch'),
+    lf_log10_L_min:  v('lf_lmin_log_slider'),
+    lf_log10_L_max:  v('lf_lmax_log_slider'),
     nslice_tfix_log: v('nslice-tfix-slider'),
     tslice_nfix_log: v('tslice-nfix-slider'),
     qdview_nfix_log: v('qdview-nfix-slider'),
@@ -683,7 +740,8 @@ function _initLuminosityDefault(defaultParams) {
 function _sliceValue(id) {
   // Every selectable anchor is a whole second or field count. Remove log/exp
   // roundoff so labels and incremental updates use exactly the selected value.
-  return Math.round(Math.pow(10, parseFloat(document.getElementById(id).value)));
+  const value = Math.pow(10, parseFloat(document.getElementById(id).value));
+  return Math.abs(value - Math.round(value)) < 1e-8 ? Math.round(value) : value;
 }
 function _fmtTcad(t_cad_s) {
   if (!isFinite(t_cad_s) || t_cad_s <= 0) return '—';
@@ -1105,6 +1163,7 @@ function segmentsByRegime(xArr, yArr, regimeArr, customdata, opts) {
       x: segX, y: segY,
       mode: 'lines',
       line: {color: col, width: lineWidth},
+      meta: {regime: cur},
       showlegend: false,
     };
     if (customdata) {
@@ -1508,7 +1567,132 @@ function render3DSurface(data, params) {
 // diamond marker tracks the optimizer's N_opt on the CURRENT curve (R value
 // read at argmin|N_sweep - N_opt|); when the slice is not near the optimum
 // t_cad, an annotation calls that out.
+function _labelBackground() {
+  return darkMode() ? '#080d16' : '#eff4fa';
+}
+
+function _lineLabelColor(color) {
+  if (darkMode()) return color;
+  const readable = {
+    '#FF1744': '#b81132', '#FF9100': '#995100', '#FFD740': '#806600',
+    '#2979FF': '#1f53ba', '#00E5FF': '#007480', '#1DE9B6': '#006d53',
+    '#9E9E9E': '#626262', [AMBER]: '#896000', [CORAL]: '#b42336',
+  };
+  return readable[color] || color;
+}
+
+// All four 2-D panels have logarithmic x axes. Plotly annotations need log
+// coordinates, whereas shapes and traces use physical coordinates.
+function _verticalReferenceLabels(guides, logRange, plotId) {
+  if (!logRange) return [];
+  const width = Math.max(200, document.getElementById(plotId).clientWidth - 100);
+  const rows = [];
+  return guides.filter(g => g.x > 0 && isFinite(g.x))
+    .sort((a, b) => a.x - b.x).flatMap(g => {
+      const x = Math.log10(g.x);
+      if (x < logRange[0] || x > logRange[1]) return [];
+      const px = width * (x - logRange[0]) / (logRange[1] - logRange[0]);
+      const labelWidth = g.label.replace(/<[^>]*>/g, '').length * 7.2 + 10;
+      const right = px + labelWidth + 8 > width;
+      const left = right ? px - labelWidth - 5 : px + 5;
+      let row = 0;
+      while (rows[row]?.some(b => left < b[1] + 8 && left + labelWidth > b[0] - 8)) row++;
+      (rows[row] ||= []).push([left, left + labelWidth]);
+      return [{name: 'reference-label', text: g.label,
+        xref: 'x', yref: 'paper', x, y: 1,
+        xanchor: right ? 'right' : 'left', xshift: right ? -5 : 5,
+        yanchor: 'top', yshift: -7 - row * 25, showarrow: false,
+        font: {size: 12, color: _lineLabelColor(g.color)}, bgcolor: _labelBackground(), borderpad: 2}];
+    });
+}
+
+function _sliceCurveLabels(traces, colorOn, xRange, yRange, plotId, annotations) {
+  if (!xRange || !yRange) return [];
+  const plot = document.getElementById(plotId);
+  const width = Math.max(200, plot.clientWidth - 88);
+  const height = Math.max(150, plot.clientHeight - 112);
+  // Estimate text boxes in screen coordinates, so curve labels avoid the
+  // reference labels and each other even when short regime segments cluster.
+  const box = a => {
+    const lines = a.text.split('<br>').map(s => s.replace(/<[^>]*>/g, ''));
+    let w = Math.max(...lines.map(s => s.length)) * 7.2 + 8, h = lines.length * 17 + 6;
+    if (a.textangle === -90) [w, h] = [h, w];
+    const x = (a.xref === 'paper' ? a.x : (a.x - xRange[0]) / (xRange[1] - xRange[0])) * width
+      + (a.xshift || 0) + (a.ax || 0);
+    const y = (1 - (a.yref === 'paper' ? a.y : (a.y - yRange[0]) / (yRange[1] - yRange[0]))) * height
+      - (a.yshift || 0) + (a.ay || 0);
+    const left = x - (a.xanchor === 'left' ? 0 : a.xanchor === 'right' ? w : w / 2);
+    const top = y - (a.yanchor === 'top' ? 0 : a.yanchor === 'bottom' ? h : h / 2);
+    return [left, top, left + w, top + h];
+  };
+  const rateLabel = annotations.find(a => a.name === 'rate-reference-label');
+  if (rateLabel) {
+    const referenceBoxes = annotations.filter(a => a.name === 'reference-label').map(box);
+    let placed = false;
+    for (const yshift of [-5, -32, -59]) {
+      for (const x of [.98, .02]) {
+        const candidate = {...rateLabel, x, xanchor: x > .5 ? 'right' : 'left', yshift};
+        const b = box(candidate);
+        if (referenceBoxes.some(c => b[0] < c[2] + 6 && b[2] > c[0] - 6 && b[1] < c[3] + 6 && b[3] > c[1] - 6)) continue;
+        Object.assign(rateLabel, candidate);
+        placed = true;
+        break;
+      }
+      if (placed) break;
+    }
+  }
+  const occupied = annotations.map(box);
+  const curvePixels = traces.filter(t => t.mode?.includes('lines')).flatMap(t =>
+    t.x.map((x, i) => [x, t.y[i]]).filter(([x, y]) => x > 0 && y > 0).map(([x, y]) => [
+      (Math.log10(x) - xRange[0]) / (xRange[1] - xRange[0]) * width,
+      (1 - (Math.log10(y) - yRange[0]) / (yRange[1] - yRange[0])) * height,
+    ]));
+  const groups = new Map();
+  for (const trace of traces) {
+    if (!trace.mode?.includes('lines')) continue;
+    const points = trace.x.map((x, i) => [x, trace.y[i]])
+      .filter(([x, y]) => x > 0 && y > 0 && isFinite(x) && isFinite(y));
+    if (points.length < 2) continue;
+    const regime = colorOn && trace.meta?.regime >= 1 ? trace.meta.regime - 1 : -1;
+    const key = regime >= 0 ? regime : trace;
+    const span = Math.log10(points.at(-1)[0] / points[0][0]);
+    if (!groups.has(key) || groups.get(key).span < span) groups.set(key, {trace, points, regime, span});
+  }
+  return [...groups.values()].map(({trace, points, regime}) => {
+    const mid = (Math.log10(points[0][0]) + Math.log10(points.at(-1)[0])) / 2;
+    const point = points.reduce((a, b) => Math.abs(Math.log10(a[0]) - mid) < Math.abs(Math.log10(b[0]) - mid) ? a : b);
+    const x = Math.log10(point[0]), y = Math.log10(point[1]);
+    const xf = (x - xRange[0]) / (xRange[1] - xRange[0]);
+    const yf = (y - yRange[0]) / (yRange[1] - yRange[0]);
+    const color = regime >= 0 ? REGIME_HEX[regime] : (darkMode() ? '#6d9eff' : '#3b6fff');
+    const label = {name: 'curve-label',
+      text: regime >= 0 ? REGIME_LABELS[regime].replace(' · ', '<br>') : 'R<sub>det</sub>',
+      xref: 'x', yref: 'y', x, y, showarrow: true,
+      ax: xf < .2 ? 12 : xf > .8 ? -12 : 0, ay: yf > .75 ? 60 : -30,
+      xanchor: xf < .2 ? 'left' : xf > .8 ? 'right' : 'center',
+      yanchor: 'middle', arrowhead: 0, arrowwidth: 1, arrowcolor: color,
+      font: {size: 12, color: _lineLabelColor(color)}, bgcolor: _labelBackground(), borderpad: 3};
+    let placed = false;
+    for (const ay of [label.ay, 60, -60, 90, -90, 120]) {
+      for (const dx of [0, -80, 80]) {
+        const candidate = {...label, ax: label.ax + dx, ay};
+        const b = box(candidate);
+        if (b[0] < 0 || b[2] > width || b[1] < 4 || b[3] > height - 4) continue;
+        if (occupied.some(c => b[0] < c[2] + 6 && b[2] > c[0] - 6 && b[1] < c[3] + 6 && b[3] > c[1] - 6)) continue;
+        if (curvePixels.some(([px, py]) => px > b[0] - 5 && px < b[2] + 5 && py > b[1] - 5 && py < b[3] + 5)) continue;
+        Object.assign(label, candidate);
+        placed = true;
+        break;
+      }
+      if (placed) break;
+    }
+    occupied.push(box(label));
+    return label;
+  });
+}
+
 function renderNSlice(data) {
+  const colorOn = document.getElementById('regime-color-switch').checked;
   // Slice position comes from the bridge payload (falls back to optimum on
   // first render if the slice-position slider has not yet been consulted).
   const tCadRow = (data.t_cad_fix_h != null && isFinite(data.t_cad_fix_h))
@@ -1546,9 +1730,6 @@ function renderNSlice(data) {
   const hl = {bgcolor: hoverBg(), font: {color: hoverFontCol()}, bordercolor: 'rgba(0,0,0,0)'};
   const traces = [];
 
-  // Regime legend first (so labels sort to top)
-  regimeLegendTraces2D(!!data.color_regimes).forEach(t => traces.push(t));
-
   if (xv.length === 0) {
     Plotly.react('plot-nslice', traces, {
       template: dark ? 'plotly_dark' : 'plotly_white',
@@ -1561,7 +1742,7 @@ function renderNSlice(data) {
   }
 
   // Main rate curve — regime-coloured segments or single accent line
-  if (data.color_regimes && ridV.some(v => v != null && isFinite(v))) {
+  if (colorOn && ridV.some(v => v != null && isFinite(v))) {
     segmentsByRegime(xv, zv, ridV, cdV, {
       lineWidth: 2.5, hovertemplate: N_HOVER, hoverlabel: hl,
     }).forEach(t => traces.push(t));
@@ -1609,11 +1790,12 @@ function renderNSlice(data) {
 
   // Reference lines: ZTF horizontal (R_ztf) + ZTF vertical (N_ztf)
   const shapes = [];
+  const references = [];
   const annotations = [{
     text: 'N<sub>exp</sub> slice  |  t<sub>cad</sub> = ' +
           (tCadRow != null && isFinite(tCadRow) ? _fmtTcad(tCadRow * 3600) : '?'),
     xref: 'paper', yref: 'paper', x: 0.01, y: 1.0,
-    showarrow: false, xanchor: 'left', yanchor: 'top',
+    showarrow: false, xanchor: 'left', yanchor: 'bottom', yshift: 8,
     font: {size: 12, color: annotCol()},
   }];
   // Dashed `Opt. t_cad` callout when the slice is not near the optimum.
@@ -1621,24 +1803,24 @@ function renderNSlice(data) {
       && Math.abs(tCadRow - data.t_cad_opt_h) / (data.t_cad_opt_h + 1e-30) > 0.02) {
     annotations.push({
       text: 'Opt. t<sub>cad</sub> = ' + _fmtTcad(data.t_cad_opt_h * 3600),
-      xref: 'paper', yref: 'paper', x: 0.99, y: 0.98,
-      showarrow: false, xanchor: 'right', yanchor: 'top',
+      xref: 'paper', yref: 'paper', x: 0.99, y: 1,
+      showarrow: false, xanchor: 'right', yanchor: 'bottom', yshift: 30,
       font: {size: 10, color: AMBER},
     });
   }
   // ZTF public reference dims when the current params differ from its preset.
   const ztfLineCol = paramsMatchPreset('ztf_public') ? CORAL : GRAY_DIM;
-  if (data.R_ztf != null && isFinite(data.R_ztf)) {
+  if (data.R_ztf > 0 && isFinite(data.R_ztf)) {
     shapes.push({
       type: 'line', xref: 'paper', x0: 0, x1: 1,
       yref: 'y', y0: data.R_ztf, y1: data.R_ztf,
       line: {color: ztfLineCol, width: 1.5, dash: 'dot'},
     });
     annotations.push({
-      text: 'R<sub>ZTF</sub> = ' + (+data.R_ztf).toPrecision(2).replace(/\.?0+$/, '') + ' yr ⁻¹',
-      xref: 'paper', yref: 'y', x: 0.98, y: data.R_ztf,
-      xanchor: 'right', yanchor: 'bottom', showarrow: false,
-      font: {size: 11, color: ztfLineCol},
+      name: 'rate-reference-label', text: 'ZTF public rate',
+      xref: 'paper', yref: 'y', x: 0.98, y: Math.log10(data.R_ztf),
+      xanchor: 'right', yanchor: 'top', yshift: -5, showarrow: false,
+      font: {size: 12, color: _lineLabelColor(ztfLineCol)}, bgcolor: _labelBackground(), borderpad: 2,
     });
   }
   if (data.R_ztf != null && isFinite(data.R_ztf) && data.N_ztf != null && isFinite(data.N_ztf)) {
@@ -1647,12 +1829,13 @@ function renderNSlice(data) {
       xref: 'x', x0: data.N_ztf, x1: data.N_ztf,
       line: {color: ztfLineCol, width: 1.2, dash: 'dot'},
     });
-    annotations.push({
-      text: 'N<sub>ZTF</sub>=' + Math.round(data.N_ztf),
-      xref: 'x', yref: 'paper', x: data.N_ztf, y: 0.04,
-      xanchor: 'center', yanchor: 'bottom', showarrow: false,
-      font: {size: 10, color: ztfLineCol},
-    });
+    references.push({x: data.N_ztf, label: 'ZTF public N<sub>exp</sub>', color: ztfLineCol});
+  }
+  if (data.N_opt > 0 && isFinite(data.N_opt)) {
+    shapes.push({type: 'line', yref: 'paper', y0: 0, y1: 1,
+      xref: 'x', x0: data.N_opt, x1: data.N_opt,
+      line: {color: AMBER, width: 1.8, dash: 'dash'}});
+    references.push({x: data.N_opt, label: 'N<sub>exp,opt</sub>', color: AMBER});
   }
 
   // Explicit axis ranges — Plotly.js's autorange + fixed tickvals can
@@ -1675,13 +1858,15 @@ function renderNSlice(data) {
     }
   }
 
+  annotations.push(..._verticalReferenceLabels(references, xRange, 'plot-nslice'));
+  annotations.push(..._sliceCurveLabels(traces, colorOn, xRange, yRange, 'plot-nslice', annotations));
   const layout = {
     // No uirevision: the 2D view intentionally resets on every update
     // (matches Plotly.py default behaviour).
     template: dark ? 'plotly_dark' : 'plotly_white',
     paper_bgcolor: plotBg(), plot_bgcolor: plotBg(),
     font: {family: "'JetBrains Mono','Cascadia Code',monospace", color: fontCol(), size: 12},
-    margin: {l: 64, r: 24, b: 48, t: 40},
+    margin: {l: 64, r: 24, b: 48, t: 64},
     xaxis: Object.assign(
       {title: 'N<sub>exp</sub>', type: 'log', showgrid: true, gridcolor: gridColLight()},
       xRange ? {range: xRange, autorange: false} : {autorange: true},
@@ -1690,8 +1875,7 @@ function renderNSlice(data) {
       {title: 'R<sub>det</sub> [yr ⁻¹]', type: 'log', showgrid: true, gridcolor: gridColLight()},
       yRange ? {range: yRange, autorange: false} : {autorange: true},
     ),
-    showlegend: true,
-    legend: {x: 0.01, y: 0.98, xanchor: 'left', yanchor: 'top', bgcolor: 'rgba(0,0,0,0)', font: {size: 11}},
+    showlegend: false,
     annotations: annotations,
     shapes: shapes,
     hoverlabel: {bgcolor: hoverBg(), font: {color: hoverFontCol()}, bordercolor: 'rgba(0,0,0,0)'},
@@ -1704,7 +1888,7 @@ function renderNSlice(data) {
 // Builds two data regions: (1) a continuous sub-night sweep (t_cad < gap_lo_h)
 // taken from the 2-D grid column at N_opt, and (2) a discrete-day region
 // (integer-day cadences) extracted from the shared `dayLine` payload. In
-// optical mode an amber gap rectangle spans [gap_lo_h, gap_hi_h]. In regime-
+// optical mode a shaded gap rectangle spans [gap_lo_h, gap_hi_h]. In regime-
 // colour mode both regions use `segmentsByRegime`, and discrete days get
 // per-day markers coloured by regime.
 function renderTSlice(data) {
@@ -1771,12 +1955,11 @@ function renderTSlice(data) {
 
   const dark = darkMode();
   const accent = dark ? '#6d9eff' : '#3b6fff';
-  const gapCol = dark ? 'rgba(255,200,100,0.07)' : 'rgba(200,140,0,0.07)';
+  const gapCol = dark ? 'rgba(139,160,192,0.07)' : 'rgba(75,96,128,0.07)';
   const hl = {bgcolor: hoverBg(), font: {color: hoverFontCol()}, bordercolor: 'rgba(0,0,0,0)'};
-  const colorOn = !!data.color_regimes;
+  const colorOn = document.getElementById('regime-color-switch').checked;
 
   const traces = [];
-  regimeLegendTraces2D(colorOn).forEach(t => traces.push(t));
 
   if (!hasCont && !hasDisc) {
     Plotly.react('plot-tslice', traces, {
@@ -1894,11 +2077,12 @@ function renderTSlice(data) {
 
   // ── Shapes: gap rectangle + ZTF H-line + ZTF V-line + opt V-line ─────────
   const shapes = [];
+  const references = [];
   const annotations = [{
     text: 't<sub>cad</sub> slice  |  N<sub>exp</sub> = ' +
           (N_fix != null && isFinite(N_fix) ? _fmtNexp(N_fix) + ' fields' : '?'),
     xref: 'paper', yref: 'paper', x: 0.01, y: 1.0,
-    showarrow: false, xanchor: 'left', yanchor: 'top',
+    showarrow: false, xanchor: 'left', yanchor: 'bottom', yshift: 8,
     font: {size: 12, color: annotCol()},
   }];
   // Dashed `Opt. N_exp` callout when the slice is not near the optimum.
@@ -1906,8 +2090,8 @@ function renderTSlice(data) {
       && Math.abs(N_fix - data.N_opt) / (data.N_opt + 1e-30) > 0.02) {
     annotations.push({
       text: 'Opt. N<sub>exp</sub> = ' + _fmtNexp(data.N_opt),
-      xref: 'paper', yref: 'paper', x: 0.99, y: 0.98,
-      showarrow: false, xanchor: 'right', yanchor: 'top',
+      xref: 'paper', yref: 'paper', x: 0.99, y: 1,
+      showarrow: false, xanchor: 'right', yanchor: 'bottom', yshift: 30,
       font: {size: 10, color: AMBER},
     });
   }
@@ -1921,25 +2105,25 @@ function renderTSlice(data) {
     annotations.push({
       text: 'Excluded cadences',
       xref: 'x', yref: 'paper',
-      x: Math.sqrt(gapLo * gapHi), y: 0.99,
-      xanchor: 'center', yanchor: 'top', showarrow: false,
-      font: {size: 10, color: AMBER},
+      x: Math.log10(Math.sqrt(gapLo * gapHi)), y: 0.5,
+      xanchor: 'center', yanchor: 'middle', showarrow: false, textangle: -90,
+      font: {size: 10, color: annotCol()}, bgcolor: _labelBackground(), borderpad: 2,
     });
   }
 
   // ZTF public reference dims when the current params differ from its preset.
   const ztfLineCol = paramsMatchPreset('ztf_public') ? CORAL : GRAY_DIM;
-  if (data.R_ztf != null && isFinite(data.R_ztf)) {
+  if (data.R_ztf > 0 && isFinite(data.R_ztf)) {
     shapes.push({
       type: 'line', xref: 'paper', x0: 0, x1: 1,
       yref: 'y', y0: data.R_ztf, y1: data.R_ztf,
       line: {color: ztfLineCol, width: 1.5, dash: 'dot'},
     });
     annotations.push({
-      text: 'R<sub>ZTF</sub> = ' + (+data.R_ztf).toPrecision(2).replace(/\.?0+$/, '') + ' yr ⁻¹',
-      xref: 'paper', yref: 'y', x: 0.98, y: data.R_ztf,
-      xanchor: 'right', yanchor: 'bottom', showarrow: false,
-      font: {size: 11, color: ztfLineCol},
+      name: 'rate-reference-label', text: 'ZTF public rate',
+      xref: 'paper', yref: 'y', x: 0.98, y: Math.log10(data.R_ztf),
+      xanchor: 'right', yanchor: 'top', yshift: -5, showarrow: false,
+      font: {size: 12, color: _lineLabelColor(ztfLineCol)}, bgcolor: _labelBackground(), borderpad: 2,
     });
   }
 
@@ -1950,6 +2134,7 @@ function renderTSlice(data) {
       xref: 'x', x0: tZtfH, x1: tZtfH,
       line: {color: ztfLineCol, width: 1.2, dash: 'dot'},
     });
+    references.push({x: tZtfH, label: 'ZTF public t<sub>cad</sub>', color: ztfLineCol});
   }
 
   if (tOptH != null && isFinite(tOptH)) {
@@ -1958,6 +2143,7 @@ function renderTSlice(data) {
       xref: 'x', x0: tOptH, x1: tOptH,
       line: {color: AMBER, width: 1.8, dash: 'dash'},
     });
+    references.push({x: tOptH, label: 't<sub>cad,opt</sub>', color: AMBER});
   }
 
   // Explicit axis ranges — combine cont + disc regions; otherwise Plotly.js's
@@ -1982,13 +2168,15 @@ function renderTSlice(data) {
     }
   }
 
+  annotations.push(..._verticalReferenceLabels(references, xRangeT, 'plot-tslice'));
+  annotations.push(..._sliceCurveLabels(traces, colorOn, xRangeT, yRangeT, 'plot-tslice', annotations));
   const layout = {
     // No uirevision: the 2D view intentionally resets on every update
     // (matches Plotly.py default behaviour).
     template: dark ? 'plotly_dark' : 'plotly_white',
     paper_bgcolor: plotBg(), plot_bgcolor: plotBg(),
     font: {family: "'JetBrains Mono','Cascadia Code',monospace", color: fontCol(), size: 12},
-    margin: {l: 64, r: 24, b: 48, t: 40},
+    margin: {l: 64, r: 24, b: 48, t: 64},
     xaxis: Object.assign(
       {title: 't<sub>cad</sub>', type: 'log',
        tickvals: TCAD_TICKVALS_H, ticktext: TCAD_TICKTEXT,
@@ -1999,8 +2187,7 @@ function renderTSlice(data) {
       {title: 'R<sub>det</sub> [yr ⁻¹]', type: 'log', showgrid: true, gridcolor: gridColLight()},
       yRangeT ? {range: yRangeT, autorange: false} : {autorange: true},
     ),
-    showlegend: true,
-    legend: {x: 0.01, y: 0.98, xanchor: 'left', yanchor: 'top', bgcolor: 'rgba(0,0,0,0)', font: {size: 11}},
+    showlegend: false,
     annotations: annotations,
     shapes: shapes,
     hoverlabel: {bgcolor: hoverBg(), font: {color: hoverFontCol()}, bordercolor: 'rgba(0,0,0,0)'},
@@ -2020,7 +2207,7 @@ function _renderQDPlot(opts) {
   // Shared rendering for R(q) and R(D). opts:
   //   plotId, axisLabel ('q' or 'D [Gpc]'), xGrid, yCum, yDiff, mode ('cum'|'diff'),
   //   nFix, tCadH, totalRate, guides [{x,label,style}], accentMarker {x,label} or null,
-  //   panelTitle ('R(q)' or 'R(D)'), hoverCum, hoverDiff, yLabelCum, yLabelDiff, xRange.
+  //   panelTitle, symbol ('q' or 'D'), hoverCum, hoverDiff, yLabelCum, yLabelDiff, xRange.
   const dark = darkMode();
   const accent = dark ? '#6d9eff' : '#3b6fff';
   const hl = {bgcolor: hoverBg(), font: {color: hoverFontCol()}, bordercolor: 'rgba(0,0,0,0)'};
@@ -2037,7 +2224,8 @@ function _renderQDPlot(opts) {
   for (let i = 0; i < n; i++) {
     const x = xArr[i], y = yArr[i];
     if (x == null || y == null) continue;
-    if (!isFinite(x) || !isFinite(y) || !(y > 0)) continue;
+    if (!isFinite(x) || !isFinite(y) || y < 0) continue;
+    if (opts.mode === 'diff' && y === 0) { xv.push(x); yv.push(null); cdV.push(null); continue; }
     xv.push(x); yv.push(y);
     const frac = (opts.mode === 'cum' && totalR != null) ? y / totalR : null;
     cdV.push([cdNum(opts.nFix, 4), cdNum(opts.tCadH, 4), cdPct(frac)]);
@@ -2045,12 +2233,14 @@ function _renderQDPlot(opts) {
 
   const traces = [];
 
-  if (xv.length === 0) {
+  if (!yv.some(y => y > 0)) {
     Plotly.react(opts.plotId, traces, {
       template: dark ? 'plotly_dark' : 'plotly_white',
       paper_bgcolor: plotBg(), plot_bgcolor: plotBg(),
+      xaxis: {visible: false}, yaxis: {visible: false},
       annotations: [{
-        text: 'No positive detection rates for these settings.',
+        text: opts.opticalExcluded ? 'Cadence excluded by optical survey mode.'
+          : 'No positive detection rates for these settings.',
         xref: 'paper', yref: 'paper', x: 0.5, y: 0.5, showarrow: false,
         font: {size: 13, color: annotCol()},
       }],
@@ -2068,53 +2258,46 @@ function _renderQDPlot(opts) {
     hoverlabel: hl,
   });
 
-  // Vertical guides for physical reference scales (dashed gray).
+  // Label each visible guide directly, staggering nearby labels.
   const shapes = [];
   const annotations = [];
-  (opts.guides || []).forEach((g, idx) => {
-    if (g.x == null || !isFinite(g.x) || g.x <= 0) return;
-    shapes.push({
-      type: 'line', yref: 'paper', y0: 0, y1: 1,
-      xref: 'x', x0: g.x, x1: g.x,
-      line: {color: annotCol(), width: 1.2, dash: 'dash'},
-    });
-    annotations.push({
-      text: g.label, xref: 'x', yref: 'paper',
-      // Plotly annotations use log coordinates on log axes; shapes use data coordinates.
-      x: Math.log10(g.x), y: 0.95 - 0.05 * idx,
-      xanchor: opts.xRange && g.x > 0.95 * opts.xRange[1] ? 'right' : 'left',
-      yanchor: 'top', showarrow: false,
-      font: {size: 10, color: annotCol()},
-    });
+  const references = [];
+  const guides = [...(opts.guides || [])];
+  if (opts.accentMarker) guides.push({...opts.accentMarker, kind: 'cut'});
+  guides.forEach(g => {
+    if (!(g.x > 0) || !isFinite(g.x)) return;
+    const style = g.kind === 'median'
+      ? {color: dark ? '#2dd4bf' : '#0f766e', width: 2.5, dash: 'solid'}
+      : g.kind === 'cadence'
+        ? {color: dark ? '#f472b6' : '#be185d', width: 1.8, dash: 'dash'}
+        : g.kind === 'cut'
+          ? {color: accent, width: 1.5, dash: 'dashdot'}
+          : {color: annotCol(), width: 1, dash: 'dot'};
+    const inRange = !opts.xRange || (g.x >= opts.xRange[0] && g.x <= opts.xRange[1]);
+    if (inRange) shapes.push({type: 'line', yref: 'paper', y0: 0, y1: 1,
+      xref: 'x', x0: g.x, x1: g.x, line: style});
+    references.push({...g, color: style.color});
+    if (g.kind === 'median' && opts.mode === 'cum' && totalR != null) {
+      traces.push({type: 'scatter', x: [g.x], y: [totalR / 2], mode: 'markers',
+        marker: {color: style.color, size: 8, line: {color: plotBg(), width: 1.5}},
+        customdata: [[cdNum(opts.nFix, 4), cdNum(opts.tCadH, 4), cdPct(0.5)]],
+        hovertemplate: opts.hoverCum, showlegend: false});
+    }
   });
-
-  // Accent marker for the sidebar's own filter value (only if > 0).
-  if (opts.accentMarker && opts.accentMarker.x != null
-      && isFinite(opts.accentMarker.x) && opts.accentMarker.x > 0) {
-    shapes.push({
-      type: 'line', yref: 'paper', y0: 0, y1: 1,
-      xref: 'x', x0: opts.accentMarker.x, x1: opts.accentMarker.x,
-      line: {color: accent, width: 1.6, dash: 'solid'},
-    });
-    annotations.push({
-      text: opts.accentMarker.label, xref: 'x', yref: 'paper',
-      x: Math.log10(opts.accentMarker.x), y: 0.04,
-      xanchor: 'left', yanchor: 'bottom', showarrow: false,
-      font: {size: 10, color: accent},
-    });
-  }
+  annotations.push(..._verticalReferenceLabels(references,
+    opts.xRange ? opts.xRange.map(Math.log10) : [Math.log10(xv[0]), Math.log10(xv.at(-1))],
+    opts.plotId));
 
   // Strategy + mode annotation (top-left).
   const tCadStr = (opts.tCadH != null && isFinite(opts.tCadH))
     ? _fmtTcad(opts.tCadH * 3600) : '?';
   const nStr = (opts.nFix != null && isFinite(opts.nFix)) ? _fmtNexp(opts.nFix) : '?';
-  // opts.panelTitle is "R(q)" or "R(D)" — charAt(2) extracts the inner symbol.
-  const innerSym = opts.panelTitle.charAt(2);
+  const innerSym = opts.symbol;
   const modeLabel = (opts.mode === 'diff')
     ? ('Differential dR<sub>det</sub>/d' + innerSym)
     : 'Cumulative';
   annotations.push({
-    text: opts.panelTitle + ' slice  |  N<sub>exp</sub> = ' + nStr +
+    text: opts.panelTitle + '  |  N<sub>exp</sub> = ' + nStr +
           ', t<sub>cad</sub> = ' + tCadStr,
     xref: 'paper', yref: 'paper', x: 0.01, y: 1.0, yshift: 2,
     showarrow: false, xanchor: 'left', yanchor: 'bottom',
@@ -2139,7 +2322,11 @@ function _renderQDPlot(opts) {
   // y-axis range from data.
   let yRange = null;
   let yLo = Infinity, yHi = -Infinity;
-  for (const y of yv) { if (y > 0) { if (y < yLo) yLo = y; if (y > yHi) yHi = y; } }
+  for (let i = 0; i < yv.length; i++) {
+    if (opts.xRange && (xv[i] < opts.xRange[0] || xv[i] > opts.xRange[1])) continue;
+    const y = yv[i];
+    if (y > 0) { if (y < yLo) yLo = y; if (y > yHi) yHi = y; }
+  }
   if (isFinite(yLo) && isFinite(yHi) && yLo > 0 && yHi > 0 && yHi > yLo * 1.0001) {
     yRange = [Math.log10(yLo) - 0.1, Math.log10(yHi) + 0.1];
   }
@@ -2148,9 +2335,10 @@ function _renderQDPlot(opts) {
     template: dark ? 'plotly_dark' : 'plotly_white',
     paper_bgcolor: plotBg(), plot_bgcolor: plotBg(),
     font: {family: "'JetBrains Mono','Cascadia Code',monospace", color: fontCol(), size: 12},
-    margin: {l: 64, r: 24, b: 48, t: 40},
+    margin: {l: 70, r: 26, b: 48, t: 64},
     xaxis: Object.assign(
-      {title: opts.axisLabel, type: 'log', showgrid: true, gridcolor: gridColLight()},
+      {title: opts.axisLabel, type: 'log', visible: true, showgrid: true, gridcolor: gridColLight(),
+       exponentformat: 'power', showexponent: 'all'},
       // Plotly log-axis ranges are in log10 of the data; convert here.
       (opts.xRange && opts.xRange[0] > 0 && opts.xRange[1] > 0)
         ? {range: [Math.log10(opts.xRange[0]), Math.log10(opts.xRange[1])], autorange: false}
@@ -2158,8 +2346,10 @@ function _renderQDPlot(opts) {
     ),
     yaxis: Object.assign(
       {title: (opts.mode === 'diff') ? opts.yLabelDiff : opts.yLabelCum,
-       type: 'log', showgrid: true, gridcolor: gridColLight()},
-      yRange ? {range: yRange, autorange: false} : {autorange: true},
+       type: opts.mode === 'cum' ? 'linear' : 'log', visible: true, showgrid: true, gridcolor: gridColLight()},
+      opts.mode === 'cum' && totalR != null
+        ? {range: [0, totalR * 1.05], autorange: false}
+        : yRange ? {range: yRange, autorange: false} : {autorange: true},
     ),
     showlegend: false,
     annotations: annotations,
@@ -2170,14 +2360,31 @@ function _renderQDPlot(opts) {
   Plotly.react(opts.plotId, traces, layout, {responsive: true});
 }
 
+function _updateQDOpticalStatus(data) {
+  const status = document.getElementById('qdview-optical-status');
+  status.hidden = !data.qdview_optical_on;
+  const excluded = data.qdview_optical_on && data.qdview_optical_cadence_valid === false;
+  status.classList.toggle('excluded', excluded);
+  status.textContent = !data.qdview_optical_on ? '' : excluded
+    ? 'Cadence excluded by optical survey mode.'
+    : data.qdview_optical_subday ? 'Optical: within-night' : 'Optical: integer-day';
+  return excluded;
+}
+
 function renderQView(data) {
   const qNr  = data.qdview_q_nr;
   const qDec = data.qdview_q_dec;
   const qJ   = data.qdview_q_j;
   const tCadH = data.qdview_t_cad_fix_h;
   const nFix  = data.qdview_N_fix;
+  const opticalExcluded = _updateQDOpticalStatus(data);
 
-  const guides = [];
+  document.getElementById('qdview-lf-note').hidden = !data.qdview_lf_on;
+  const guides = [
+    {x: data.qdview_q_med, label: 'q<sub>med</sub>', kind: 'median'},
+    {x: data.qdview_q_i, label: 'q<sub>i</sub>', kind: 'cadence'},
+    {x: data.qdview_q_Euc, label: 'q<sub>Euc</sub>'},
+  ];
   if (qDec != null && isFinite(qDec)) guides.push({x: qDec, label: 'q<sub>dec</sub>'});
   if (qJ   != null && isFinite(qJ))   guides.push({x: qJ,   label: 'q<sub>j</sub>'});
   if (qNr  != null && isFinite(qNr))  guides.push({x: qNr,  label: 'q<sub>nr</sub>'});
@@ -2193,29 +2400,63 @@ function renderQView(data) {
     yCum:  data.qdview_Rq_cum_flat  || [],
     yDiff: data.qdview_Rq_diff_flat || [],
     mode: _qdviewMode,
+    opticalExcluded,
     nFix: nFix,
     tCadH: tCadH,
     totalRate: data.qdview_total_rate_q,
     belowPlotFraction: data.qdview_q_below_plot_fraction,
     guides: guides,
     accentMarker: accentMarker,
-    panelTitle: 'R(q)',
+    panelTitle: 'R<sub>det</sub>(q) integrated over D',
+    symbol: 'q',
     hoverCum: Q_HOVER_CUM,
     hoverDiff: Q_HOVER_DIFF,
-    yLabelCum:  'R<sub>det</sub>(q ≥ q<sub>min</sub>) [yr ⁻¹]',
+    yLabelCum: qMinSidebar > 0
+      ? 'R<sub>det</sub>(q ≥ q<sub>min</sub>) [yr ⁻¹]' : 'R<sub>det</sub> [yr ⁻¹]',
     yLabelDiff: 'dR<sub>det</sub>/dq [yr ⁻¹]',
-    // Log x-axis: lower bound matches the bridge view-grid (q_nr/200).
+    // Include the requested Euclidean reference even beyond the modeled angles.
     xRange: (qNr != null && isFinite(qNr) && qNr > 0)
-      ? [qNr / 200.0, qNr * 1.02] : null,
+      ? [data.qdview_q_grid_flat[0], Math.max(qNr, data.qdview_q_Euc || 0) * 1.04] : null,
   });
+}
+
+function _distanceViewStart(data) {
+  const grid = data.qdview_D_grid_Gpc_flat || [];
+  const rates = data.qdview_RD_cum_flat || [];
+  const total = data.qdview_total_rate_D;
+  const fallback = {x: grid[0], belowFraction: data.qdview_D_below_plot_fraction};
+  if (!grid.length || !(total > 0) || !(rates[0] >= total * 0.99)) return fallback;
+
+  // Focus on the detected population: trim at most the lowest 1%, with
+  // padding. Interpolate the survival curve in log distance; never renormalize.
+  const i = rates.findIndex(r => r != null && r <= total * 0.99);
+  if (i < 1 || !(rates[i - 1] > rates[i])) return fallback;
+  const fraction = (rates[i - 1] - total * 0.99) / (rates[i - 1] - rates[i]);
+  const quantile = 10 ** (Math.log10(grid[i - 1]) + fraction * Math.log10(grid[i] / grid[i - 1]));
+  const medianLimit = data.qdview_D_med_Gpc > 0 ? data.qdview_D_med_Gpc / 1.1 : Infinity;
+  const x = Math.max(grid[0], Math.min(quantile / 1.15, medianLimit));
+  const j = grid.findIndex(d => d >= x);
+  if (j < 1) return fallback;
+  const weight = Math.log10(x / grid[j - 1]) / Math.log10(grid[j] / grid[j - 1]);
+  const rate = rates[j - 1] + weight * (rates[j] - rates[j - 1]);
+  return {x, belowFraction: Math.max(0, 1 - rate / total)};
 }
 
 function renderDView(data) {
   const dEucGpc = data.qdview_D_Euc_Gpc;
   const tCadH = data.qdview_t_cad_fix_h;
   const nFix  = data.qdview_N_fix;
+  const viewStart = _distanceViewStart(data);
+  const opticalExcluded = _updateQDOpticalStatus(data);
 
-  const guides = [];
+  document.getElementById('qdview-lf-note').hidden = !data.qdview_lf_on;
+  const guides = [
+    {x: data.qdview_D_med_Gpc, label: 'D<sub>med</sub>', kind: 'median'},
+    {x: data.qdview_D_i_Gpc, label: 'D<sub>i</sub>', kind: 'cadence'},
+    {x: data.qdview_D_dec_Gpc, label: 'D<sub>dec</sub>'},
+    {x: data.qdview_D_j_Gpc, label: 'D<sub>j</sub>'},
+    {x: data.qdview_D_nr_Gpc, label: 'D<sub>nr</sub>'},
+  ];
   if (dEucGpc != null && isFinite(dEucGpc)) {
     guides.push({x: dEucGpc, label: 'D<sub>Euc</sub>'});
   }
@@ -2224,6 +2465,24 @@ function renderDView(data) {
   const accentMarker = (dMinSidebar != null && dMinSidebar > 0)
     ? {x: dMinSidebar, label: 'D<sub>min</sub>'} : null;
 
+  // Show every requested reference at its actual distance. Retain the
+  // population-based lower bound when all reference scales lie above it.
+  const scales = guides.map(g => g.x).filter(x => x > 0 && isFinite(x));
+  const xLow = Math.min(viewStart.x, ...scales.map(x => x / 1.15));
+  const xHigh = Math.max(dEucGpc, ...scales) * 1.04;
+  let belowFraction = viewStart.belowFraction;
+  if (xLow < viewStart.x && data.qdview_total_rate_D > 0) {
+    const grid = data.qdview_D_grid_Gpc_flat;
+    const rates = data.qdview_RD_cum_flat;
+    const j = grid.findIndex(x => x >= xLow);
+    if (j < 1) belowFraction = data.qdview_D_below_plot_fraction;
+    else {
+      const weight = Math.log10(xLow / grid[j - 1]) / Math.log10(grid[j] / grid[j - 1]);
+      const rate = rates[j - 1] + weight * (rates[j] - rates[j - 1]);
+      belowFraction = Math.max(0, 1 - rate / data.qdview_total_rate_D);
+    }
+  }
+
   _renderQDPlot({
     plotId: 'plot-dview',
     axisLabel: 'D [Gpc]',
@@ -2231,20 +2490,23 @@ function renderDView(data) {
     yCum:  data.qdview_RD_cum_flat     || [],
     yDiff: data.qdview_RD_diff_flat    || [],
     mode: _qdviewMode,
+    opticalExcluded,
     nFix: nFix,
     tCadH: tCadH,
     totalRate: data.qdview_total_rate_D,
-    belowPlotFraction: data.qdview_D_below_plot_fraction,
+    belowPlotFraction: belowFraction,
     guides: guides,
     accentMarker: accentMarker,
-    panelTitle: 'R(D)',
+    panelTitle: 'R<sub>det</sub>(D) integrated over q',
+    symbol: 'D',
     hoverCum: D_HOVER_CUM,
     hoverDiff: D_HOVER_DIFF,
-    yLabelCum:  'R<sub>det</sub>(D ≥ D<sub>min</sub>) [yr ⁻¹]',
+    yLabelCum: dMinSidebar > 0
+      ? 'R<sub>det</sub>(D ≥ D<sub>min</sub>) [yr ⁻¹]' : 'R<sub>det</sub> [yr ⁻¹]',
     yLabelDiff: 'dR<sub>det</sub>/dD [yr ⁻¹ Gpc⁻¹]',
-    // Log x-axis: lower bound matches the bridge view-grid (D_Euc/1000).
+    // Extending the reference view does not extend the physical population.
     xRange: (dEucGpc != null && isFinite(dEucGpc) && dEucGpc > 0)
-      ? [dEucGpc / 1000.0, dEucGpc * 1.02] : null,
+      ? [xLow, xHigh] : null,
   });
 }
 
@@ -2257,6 +2519,22 @@ function rerenderAll(data) {
   if (_currentTab === 'qview')  renderQView(data);
   if (_currentTab === 'dview')  renderDView(data);
 }
+
+// Inline labels depend on available pixel width as well as axis ranges.
+async function _resizeActivePlot() {
+  const tab = _currentTab;
+  const plot = document.getElementById('plot-' + tab);
+  if (!plot?._fullLayout) return;
+  await Plotly.Plots.resize(plot);
+  const render = {nslice: renderNSlice, tslice: renderTSlice, qview: renderQView, dview: renderDView}[tab];
+  if (_lastData && render && _currentTab === tab) render(_lastData);
+}
+
+let _plotResizeTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(_plotResizeTimer);
+  _plotResizeTimer = setTimeout(_resizeActivePlot, 200);
+});
 
 // ── Metrics bar update ─────────────────────────────────────────────────────
 function updateMetricsBar(data) {

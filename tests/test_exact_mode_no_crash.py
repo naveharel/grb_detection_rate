@@ -76,7 +76,7 @@ PRESETS = {
                    "A_log": -4.68, "omega_exp_deg2": 47.0, "t_overhead_s": 15.0},
     "ztf_hc":     {"optical_survey": True, "i_det": 2, "f_live": 0.166, "t_night_h": 6.0,
                    "A_log": -4.68, "omega_exp_deg2": 47.0, "t_overhead_s": 15.0},
-    "rubin":      {"optical_survey": True, "i_det": 2, "f_live": 0.7,
+    "custom_deep":      {"optical_survey": True, "i_det": 2, "f_live": 0.7,
                    "A_log": -7.0, "omega_exp_deg2": 9.6, "t_overhead_s": 30.0},
 }
 

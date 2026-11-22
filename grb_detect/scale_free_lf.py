@@ -3,7 +3,9 @@
 The luminosity is L_nu(t_dec) at the observing band, in erg/s/Hz.  This
 module integrates an event-rate intensity, never a normalized intrinsic PDF.
 It retains the engine's light curve and selection rules (including its late
-phase-III continuation).  Luminosity and radial integrations are analytic.
+phase-III continuation). Luminosity and radial integrations are analytic;
+the curved-boundary population uses adaptive numerical angle integration.
+The explicit historical dispatch instead integrates dominant rectangles.
 """
 from __future__ import annotations
 
@@ -21,6 +23,8 @@ class PowerLawLuminosityFunction:
     alpha: float = -2.0
     log10_A: float = 0.0
     L_ref: float = 1e32
+    log10_L_min: float | None = None
+    log10_L_max: float | None = None
 
     def __post_init__(self):
         if not np.isfinite(self.alpha) or not -2.5 < self.alpha < -1.0:
@@ -29,6 +33,16 @@ class PowerLawLuminosityFunction:
             raise ValueError("LF log10_A must be finite and between -300 and 300")
         if not np.isfinite(self.L_ref) or self.L_ref <= 0:
             raise ValueError("LF reference luminosity must be finite and positive")
+        if self.bounded and not (
+            self.log10_L_min is not None and self.log10_L_max is not None
+            and np.isfinite(self.log10_L_min) and np.isfinite(self.log10_L_max)
+            and -100 < self.log10_L_min < self.log10_L_max < 100
+        ):
+            raise ValueError("Bounded LF requires finite -100 < log10_L_min < log10_L_max < 100")
+
+    @property
+    def bounded(self):
+        return self.log10_L_min is not None or self.log10_L_max is not None
 
     @property
     def A(self):
@@ -272,6 +286,7 @@ class AngularDistribution:
         if s_fade>0:
             for tf in model._t_first_caps(i,self.cadence,s_fade,s_mode):
                 boundaries.extend([q_at_time(tf),q_at_time(tf-self.cadence)])
+        boundaries.extend(self.extra_boundaries())
         boundaries=np.sort(np.clip(np.stack(boundaries),min(q_min,model.derived.q_nr),model.derived.q_nr),axis=0)
         self.left,self.right,self.cells,self.mass = [],[],[],[]
         for a,b in zip(boundaries[:-1],boundaries[1:]):
@@ -281,7 +296,11 @@ class AngularDistribution:
                 if not len(cells):break
                 fine = self.integral(left,right,cells,16)
                 coarse = self.integral(left,right,cells,8)
-                accept = (np.abs(fine-coarse) <= ANGULAR_RTOL*np.maximum(abs(fine),1e-280)) | (depth==21)
+                if depth == 0:
+                    reference = np.zeros(n)
+                    reference[cells] = np.maximum(abs(fine),abs(coarse))/(right-left)
+                tolerance = self.error_tolerance(fine,reference[cells]*(right-left))
+                accept = (np.abs(fine-coarse) <= tolerance) | (depth==21)
                 self.left.extend(left[accept]);self.right.extend(right[accept])
                 self.cells.extend(cells[accept]);self.mass.extend(fine[accept])
                 left,right,cells = left[~accept],right[~accept],cells[~accept]
@@ -295,8 +314,17 @@ class AngularDistribution:
     def integral(self,left,right,cells,n=16):
         x,w = _GL[n]
         q = (left+right)[None,:]/2+(right-left)[None,:]*x[:,None]/2
-        values = _exact_density(self.model,self.i,q,self.cadence[cells][None,:],*self.options)
+        values = self.density(q, cells)
         return (right-left)/2*np.sum(w[:,None]*values,axis=0)
+
+    def density(self, q, cells):
+        return _exact_density(self.model,self.i,q,self.cadence[cells][None,:],*self.options)
+
+    def extra_boundaries(self):
+        return []
+
+    def error_tolerance(self, fine, reference):
+        return ANGULAR_RTOL*np.maximum(abs(fine),1e-280)
 
     def survival(self,q):
         q = np.broadcast_to(q,self.total.shape)
@@ -321,24 +349,30 @@ class AngularDistribution:
         return np.where(ok,qm,np.nan),np.where(ok,dm,np.nan)
 
 
-def _prepared(model,i,cadence,full_integral,**options):
+def _prepared(model,i,cadence,full_integral,*,dominant=False,**options):
     cadence=np.asarray(cadence,float).reshape(-1)
+    rectangle=bool(dominant and not full_integral)
+    # Normal mode retains the curved detection boundary, with its existing
+    # best-case filter convention. Exact mode additionally honors random start
+    # times; an explicitly requested peak-time window keeps that same fallback.
+    if rectangle or (not full_integral and not model.win_from_peak):
+        options={**options,"rise_random_start":False,"fade_random_start":False}
     d=model.derived
     shape=(model.lf.alpha,model.win_from_peak,model.win_i_minus_one,
            model.phys.p,model.phys.theta_j_rad,model.phys.D_euc_cm,
            model.pls.a_II(model.phys.p),model.pls.a_III(model.phys.p),
            model.pls.alpha_II_temporal(model.phys.p),model.pls.alpha_III_temporal(model.phys.p),
            d.t_dec_s,d.t_j_s,d.q_dec,d.q_nr,d.F_j_Jy/d.F_dec_Jy,d.F_nr_Jy/d.F_dec_Jy)
-    key=(shape,i,tuple(cadence),bool(full_integral),ANGULAR_RTOL,tuple(options.items()))
+    key=(shape,i,tuple(cadence),bool(full_integral),rectangle,ANGULAR_RTOL,tuple(options.items()))
     cache=getattr(model,"_scale_free_cache",None)
     if cache is None:model._scale_free_cache=cache={}
     if key not in cache:
         if len(cache)>=12:cache.pop(next(iter(cache)))
-        cls=AngularDistribution if full_integral else RectangleDistribution
-        kwargs=dict(options)
-        if not full_integral:
-            kwargs.pop("rise_random_start");kwargs.pop("fade_random_start")
-        cache[key]=cls(model,i,cadence,**kwargs)
+        if rectangle:
+            options=dict(options)
+            options.pop("rise_random_start");options.pop("fade_random_start")
+        cls=RectangleDistribution if rectangle else AngularDistribution
+        cache[key]=cls(model,i,cadence,**options)
     return cache[key]
 
 
@@ -360,17 +394,30 @@ def _strategy(model,N,t):
     return N,t,valid,factor
 
 
-def rate(model,i,N,t,*,full_integral=False,return_regime=False,**kwargs):
+def rate(model,i,N,t,*,full_integral=False,return_regime=False,dominant=False,**kwargs):
+    if model.lf.bounded:
+        from . import bounded_lf
+        return bounded_lf.rate(model,i,N,t,full_integral=full_integral,
+                               return_regime=return_regime,dominant=dominant,**kwargs)
     N,t,valid,factor=_strategy(model,N,t)
     answer=np.full(N.shape,np.nan);regime=np.full(N.shape,np.nan)
     if np.any(valid):
         times,inverse=np.unique(t[valid],return_inverse=True)
-        prepared=_prepared(model,i,times,full_integral,**_options(**kwargs))
-        if full_integral:
-            mass=3/prepared.beta*prepared.radial*prepared.total
-        else:
+        prepared=_prepared(model,i,times,full_integral,dominant=dominant,**_options(**kwargs))
+        if isinstance(prepared,RectangleDistribution):
             mass=.5*prepared.total
             regime[valid]=(np.argmax(prepared.regime_mass,axis=0)+1)[inverse]
+        else:
+            mass=3/prepared.beta*prepared.radial*prepared.total
+        if return_regime and not full_integral and not dominant:
+            # Preserve the dominant-region color classification as metadata;
+            # its rectangles no longer define the rate or its distributions.
+            if not hasattr(prepared,"_reference_regime"):
+                options=_options(**kwargs)
+                options.pop("rise_random_start");options.pop("fade_random_start")
+                reference=RectangleDistribution(model,i,times,**options)
+                prepared._reference_regime=np.argmax(reference.regime_mass,axis=0)+1
+            regime[valid]=prepared._reference_regime[inverse]
         answer[valid]=factor[valid]*mass[inverse]
         regime=np.where(answer>0,regime,np.nan)
     return (answer,regime) if return_regime else answer
@@ -382,12 +429,15 @@ def log_rate(value):
         return np.log10(value)
 
 
-def medians(model,i,N,t,*,full_integral=False,**kwargs):
+def medians(model,i,N,t,*,full_integral=False,dominant=False,**kwargs):
+    if model.lf.bounded:
+        from . import bounded_lf
+        return bounded_lf.medians(model,i,N,t,full_integral=full_integral,**kwargs)
     N,t,valid,_=_strategy(model,N,t)
     qm,dm=np.full(N.shape,np.nan),np.full(N.shape,np.nan)
     if np.any(valid):
         times,inverse=np.unique(t[valid],return_inverse=True)
-        prepared=_prepared(model,i,times,full_integral,**_options(**kwargs))
+        prepared=_prepared(model,i,times,full_integral,dominant=dominant,**_options(**kwargs))
         if not hasattr(prepared,"_medians"):prepared._medians=prepared.medians()
         q,d=prepared._medians
         qm[valid],dm[valid]=q[inverse],d[inverse]*model.phys.D_euc_cm
@@ -396,6 +446,10 @@ def medians(model,i,N,t,*,full_integral=False,**kwargs):
 
 def distributions(model,i,N,t,*,full_integral=False,q_values=None,D_values_cm=None,**kwargs):
     """Scalar-strategy selected-mode survival functions and analytic densities."""
+    if model.lf.bounded:
+        from . import bounded_lf
+        return bounded_lf.distributions(model,i,N,t,full_integral=full_integral,
+            q_values=q_values,D_values_cm=D_values_cm,**kwargs)
     _,_,valid,factor=_strategy(model,N,t)
     if np.ndim(valid):raise ValueError("LF distributions require a scalar strategy")
     q=np.asarray([] if q_values is None else q_values,float)
@@ -406,26 +460,16 @@ def distributions(model,i,N,t,*,full_integral=False,q_values=None,D_values_cm=No
     if not valid:return empty
     dist=_prepared(model,i,np.array([t]),full_integral,**opts)
     qmed,dmed=medians(model,i,N,t,full_integral=full_integral,**kwargs)
-    if full_integral:
-        factor=float(factor)*3/dist.beta
-        total=factor*dist.radial*float(dist.total[0])
-        qs=np.array([factor*dist.radial*dist.survival(np.array([v]))[0] for v in q.flat]).reshape(q.shape)
-        qd=factor*dist.radial*_exact_density(model,i,q,np.asarray(t),*dist.options)
-        qd=np.where((q>=q0)&(q<=model.derived.q_nr),qd,0.)
-        dn=np.clip(D/model.phys.D_euc_cm,max(0.,min(d0,1)),1)
-        with np.errstate(divide="ignore",invalid="ignore",over="ignore"):
-            ds=factor*float(dist.total[0])*(-np.expm1(dist.h*np.log(dn)))/dist.h
-            dd=factor*float(dist.total[0])*dn**(dist.h-1)/model.phys.D_euc_cm
-        dd=np.where((D>=opts["D_min"])&(D>0)&(D<=model.phys.D_euc_cm)&(d0<1),dd,0.)
-        ds=np.where(d0>=1,0.,ds)
-    else:
-        factor=float(factor)/2
-        total=factor*float(dist.total[0])
-        qs=factor*dist.survival(q=q[...,None])[...,0]
-        qd=factor*dist.survival(q=q[...,None],differential="q")[...,0]
-        qd=np.where((q>=q0)&(q<=model.derived.q_nr),qd,0.)
-        ds=factor*dist.survival(distance=(D/model.phys.D_euc_cm)[...,None])[...,0]
-        dd=factor*dist.survival(distance=(D/model.phys.D_euc_cm)[...,None],differential="D")[...,0]/model.phys.D_euc_cm
-        dd=np.where((D>=opts["D_min"])&(D>0)&(D<=model.phys.D_euc_cm),dd,0.)
+    factor=float(factor)*3/dist.beta
+    total=factor*dist.radial*float(dist.total[0])
+    qs=np.array([factor*dist.radial*dist.survival(np.array([v]))[0] for v in q.flat]).reshape(q.shape)
+    qd=factor*dist.radial*_exact_density(model,i,q,np.asarray(t),*dist.options)
+    qd=np.where((q>=q0)&(q<=model.derived.q_nr),qd,0.)
+    dn=np.clip(D/model.phys.D_euc_cm,max(0.,min(d0,1)),1)
+    with np.errstate(divide="ignore",invalid="ignore",over="ignore"):
+        ds=factor*float(dist.total[0])*(-np.expm1(dist.h*np.log(dn)))/dist.h
+        dd=factor*float(dist.total[0])*dn**(dist.h-1)/model.phys.D_euc_cm
+    dd=np.where((D>=opts["D_min"])&(D>0)&(D<=model.phys.D_euc_cm)&(d0<1),dd,0.)
+    ds=np.where(d0>=1,0.,ds)
     return dict(total_rate=total,q_survival=qs,dR_dq=qd,D_survival=ds,dR_dD_per_cm=dd,
                 q_med=float(qmed),D_med_cm=float(dmed))

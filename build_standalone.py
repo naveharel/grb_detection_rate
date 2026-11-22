@@ -83,16 +83,16 @@ def _cs_slider(sid: str, smin: float, smax: float, step: float,
 
 _CADENCE_SECONDS = (
     [100, 200, 300, 600, 900, 1200, 1800, 2700, 3600, 5400, 7200,
-     10800, 14400, 21600, 28800, 43200, 64800]
+     3528, 7056, 10800, 14400, 21600, 28800, 43200, 64800]
     + [days * 86400 for days in (1, 1.5, 2, 3, 4, 5, 7, 10, 14, 21,
                                  30, 42, 60, 90, 120, 180, 270, 365)]
 )
-_CADENCE_LOGS = [math.log10(t) for t in _CADENCE_SECONDS]
+_CADENCE_LOGS = sorted(math.log10(t) for t in _CADENCE_SECONDS)
 _CADENCE_MARKS = [(math.log10(t), label) for t, label in
                   [(100, '100 s'), (3600, '1 hr'), (86400, '1 day'),
                    (172800, '2 day'), (604800, '1 wk'), (365 * 86400, '1 yr')]]
 _FIELD_LOGS = [math.log10(n) for n in
-               (1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 70, 100, 150, 200,
+               (1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 53, 70, 100, 150, 160, 200,
                 300, 500, 700, 1000, 1500, 2000, 3000, 5000, 7000, 10000)]
 
 _SLIDERS = [
@@ -121,6 +121,8 @@ _SLIDERS = [
     # All-positive-L intensity; L = L_nu(t_dec), L_ref = 1e32 erg/s/Hz.
     ('LF_ALPHA',    'lf_alpha',    -2.49,  -1.01,   0.001,  -2,      [(-2.49,'-2.49'),(-2,'-2'),(-1.5,'-1.5'),(-1.01,'-1.01')]),
     ('LF_NORM_LOG', 'lf_norm_log', -3,     3,       0.05,   0,       [(-3,'-3'),(-1,'-1'),(0,'0'),(1,'1'),(3,'3')]),
+    ('LF_LMIN_LOG', 'lf_lmin_log', 10,     60,      0.01,   28,      [(10,'10'),(28,'28'),(40,'40'),(60,'60')]),
+    ('LF_LMAX_LOG', 'lf_lmax_log', 10,     60,      0.01,   36,      [(10,'10'),(28,'28'),(36,'36'),(60,'60')]),
     # Disabled until Python supplies the physics-derived value and bold default.
     # 30 is only an initial track position, not a normalization default.
     ('L1DAY_LOG',   'l1day_log',   24,     36,      0.01,   30,      [(24,'24'),(32,'32'),(36,'36')]),

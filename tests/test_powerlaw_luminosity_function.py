@@ -118,8 +118,7 @@ def test_factory_distinguishes_scale_free_and_bounded_reference():
     assert m.lf.alpha == -2 and m.lf.A == 1 and m.lf.L_ref == 1e32
     assert make_rate_model(**BASE).lf is None
     assert make_rate_model(**BASE) is make_rate_model(**BASE, lf_on=False)
-    with pytest.raises(TypeError):
-        make_rate_model(**BASE, lf_on=True, lf_log10_L_min=42.5)
+    assert make_rate_model(**BASE, lf_on=True, lf_log10_L_min=42.5).lf.bounded is False
 
 
 @pytest.mark.parametrize("full", [False, True])
@@ -253,13 +252,83 @@ def test_adaptive_quadrature_precision_preserves_rate_and_medians(monkeypatch):
     assert coarse["D_med_cm"] == pytest.approx(refined["D_med_cm"], rel=0.01)
 
 
-def test_approximate_population_is_distinct_from_full_population():
-    m = model()
-    arguments = dict(q_values=np.array([0, 1, 2, 4]), D_values_cm=np.array([]))
-    approximate = m.lf_distributions(2, N, CADENCE, full_integral=False, **arguments)
-    full = m.lf_distributions(2, N, CADENCE, full_integral=True, **arguments)
-    assert 0 < approximate["total_rate"] < full["total_rate"]
-    assert abs(approximate["q_med"]-full["q_med"]) > 0.01
+@pytest.mark.parametrize("alpha", [-2.49, -2, -1.01])
+@pytest.mark.parametrize("selection", [dict(), dict(q_min=.7, D_min_cm=.03*GPC_TO_CM),
+    dict(s_rise=.3), dict(s_fade=.3), dict(s_rise=.3, s_fade=.3)])
+def test_analytic_population_matches_full_geometry_with_hard_filters(alpha, selection):
+    m = model(lf_alpha=alpha)
+    arguments = dict(q_values=np.array([0, .7, 1, m.derived.q_dec, 2, 4]),
+                     D_values_cm=np.array([.01,.1,1])*m.phys.D_euc_cm, **selection)
+    analytic = m.lf_distributions(2, N, CADENCE, full_integral=False, **arguments)
+    hard = m.lf_distributions(2, N, CADENCE, full_integral=True,
+        rise_random_start=False, fade_random_start=False, **arguments)
+    for key in analytic:
+        np.testing.assert_allclose(analytic[key], hard[key], rtol=1e-10, atol=0)
+    if not selection:
+        assert analytic["total_rate"] == pytest.approx(_reference_rate(m), rel=1e-7)
+    else:
+        random = m.lf_distributions(2, N, CADENCE, full_integral=True, **arguments)
+        assert random["total_rate"] <= analytic["total_rate"]*(1+1e-9)
+
+
+def _reference_rectangle_population(m, selection):
+    """Integrate selected single-luminosity rectangles over physical luminosity."""
+    flux=float(m.F_lim_Jy(m.t_exp_s(N,CADENCE)))*1e-23
+    L_dec=4*np.pi*m.phys.D_euc_cm**2*flux
+    fiducial=4*np.pi*m.phys.D_euc_cm**2*m.derived.F_dec_Jy*1e-23
+    luminosities=L_dec*np.geomspace(1e-14,1e16,1801)
+    qmax,dmax=[],[]
+    for luminosity in luminosities:
+        single=m._lf_scaled_copy(luminosity/fiducial)
+        _,components=single.rate_log10_dominant(2,N,CADENCE,
+            return_components=True,**selection)
+        qmax.append(float(components["q_selected"]))
+        dmax.append(float(components["D_selected_cm"])/m.phys.D_euc_cm)
+    qmax,dmax=np.nan_to_num(qmax),np.nan_to_num(dmax)
+    q0=selection.get("q_min",0.)
+    d0=selection.get("D_min_cm",0.)/m.phys.D_euc_cm
+    weights=(luminosities/m.lf.L_ref)**(m.lf.alpha+1)
+    def survival(q=q0,d=d0):
+        shells=np.maximum(qmax**2-q*q,0)*np.maximum(dmax**3-d**3,0)
+        return np.trapezoid(weights*shells,np.log(luminosities))
+    total=survival()
+    medians=[]
+    for axis,lower,upper in [("q",q0,m.derived.q_nr),("d",d0,1.)]:
+        for _ in range(42):
+            mid=(lower+upper)/2
+            if survival(**{axis:mid})>total/2:lower=mid
+            else:upper=mid
+        medians.append((lower+upper)/2)
+    volume=4*np.pi/3*(m.phys.D_euc_cm/GPC_TO_CM)**3
+    factor=.5*float(m.f_Omega(N))*m.phys.theta_j_rad**2*volume*m.lf.A
+    return factor*total,medians[0],medians[1]*m.phys.D_euc_cm
+
+
+@pytest.mark.parametrize("selection", [dict(),
+    dict(q_min=.7,D_min_cm=.03*GPC_TO_CM),dict(s_fade=.3),dict(s_rise=.3)])
+def test_historical_lf_rate_and_medians_match_single_luminosity_rectangles(selection):
+    m=model()
+    reference=_reference_rectangle_population(m,selection)
+    historical=float(10**m.rate_log10_dominant(2,N,CADENCE,**selection))
+    qmed,dmed=m.compute_medians_dominant(2,N,CADENCE,**selection)
+    np.testing.assert_allclose([historical,float(qmed),float(dmed)],reference,rtol=.005)
+    # Requesting metadata must not change the population used for the rate.
+    with_components,_=m.rate_log10_dominant(2,N,CADENCE,return_components=True,**selection)
+    assert 10**float(with_components)==pytest.approx(historical,rel=1e-12)
+    # Calling the historical path must not replace the default cached geometry.
+    normal=rate(m,False,**selection)
+    hard=rate(m,True,rise_random_start=False,fade_random_start=False,**selection)
+    assert normal==pytest.approx(hard,rel=1e-10)
+    if not selection:assert normal>historical*1.1
+
+
+def test_historical_lf_peak_window_keeps_full_integral_fallback():
+    m=model(win_from_peak=True)
+    selection=dict(s_rise=.3,s_fade=.3)
+    historical=float(10**m.rate_log10_dominant(2,N,CADENCE,**selection))
+    assert historical==pytest.approx(rate(m,True,**selection),rel=1e-12)
+    np.testing.assert_allclose(m.compute_medians_dominant(2,N,CADENCE,**selection),
+        m.compute_medians(2,N,CADENCE,full_integral=True,**selection),rtol=1e-12)
 
 
 @pytest.mark.parametrize("full", [False, True])
@@ -314,9 +383,14 @@ def test_finite_cutoff_reference_converges_at_fixed_differential_normalization(
         lf_alpha=m.lf.alpha, lf_log10_L_min=np.log10(low*one_day_conversion),
         lf_log10_L_max=np.log10(high*one_day_conversion),
         rho_grb_log10=np.log10(finite_density))
-    fn = bounded.rate_log10_full_integral if full else bounded.rate_log10
-    kwargs = dict(N_q=6000) if full else {}
-    reference = float(10**np.asarray(fn(2, N, CADENCE, **kwargs, **selection)))
+    # The improved analytic population retains the full curved boundary.
+    # Its bounded-LF reference uses the same geometry with best-case filters.
+    fn = bounded.rate_log10_full_integral
+    kwargs = dict(N_q=6000)
+    reference_selection = dict(selection)
+    if not full and not m.win_from_peak:
+        reference_selection.update(rise_random_start=False, fade_random_start=False)
+    reference = float(10**np.asarray(fn(2, N, CADENCE, **kwargs, **reference_selection)))
     assert reference/rate(m, full, **selection) == pytest.approx(1, rel=0.01)
     if full:
         refined = float(10**np.asarray(fn(2, N, CADENCE, N_q=12000, **selection)))

@@ -30,6 +30,7 @@ from grb_detect.core import (
 )
 from grb_detect.survey import exposure_time_s
 from grb_detect.detection_rate import LuminosityFunction, PowerLawLuminosityFunction
+from grb_detect import analytic_marginals
 
 # ── Optional wall-clock profiling (opt-in via GRB_PROFILE=1) ─────────────────
 # Zero overhead when the env var is unset: the context manager yields
@@ -395,9 +396,9 @@ def _build_day_line_arrays(
     D_med_Gpc_flat = np.empty((n_days, n_N), dtype=float)
 
     if isinstance(model_day.lf, PowerLawLuminosityFunction):
-        # The unbounded LF has one normalized population per cadence. Batch
-        # the day overlays so all their medians are inverted together, rather
-        # than repeating the rectangle solver in a Python loop for each day.
+        # Batch LF overlays for shared integration work. The unbounded LF
+        # reuses one normalized population per cadence; bounded medians also
+        # retain their dependence on exposure count and flux sensitivity.
         N_flat[:] = N_cols[None, :]
         t_grid = np.broadcast_to(day_vals[:, None] * DAY_S, N_flat.shape)
         selection = dict(q_min=q_min, D_min_cm=D_min_cm, s_fade=s_fade,
@@ -553,6 +554,9 @@ def _build_models(params, *, finite_cutoff_lf: LuminosityFunction | None = None)
 
     factory = make_rate_model
     lf_kw = dict(lf_on=lf_on, lf_alpha=lf_alpha, lf_log10_A=lf_log10_A)
+    lf_kw.update(lf_bounded=bool(params.get("lf_bounded", False)),
+                 lf_log10_L_min=params.get("lf_log10_L_min", 28.),
+                 lf_log10_L_max=params.get("lf_log10_L_max", 36.))
     if finite_cutoff_lf is not None:
         factory = make_finite_cutoff_rate_model
         lf_on = True
@@ -810,8 +814,7 @@ def _compute_qdview_sweep(
     model = model_night if is_subday_optical else model_day
     f_night_mul     = f_night if is_subday_optical else 1.0
     f_live_validity = f_live_night if is_subday_optical else f_live_val
-    # win_from_peak has no closed dominant-term curves (q-dependent D_eff) —
-    # the R(q)/R(D) views fall back to the full-integral branch for it.  Same
+    # Peak-time corrected horizons use the numerical reference. Same
     # for the finite-cutoff reference mixture. The scale-free app LF returns
     # its own mode-consistent population below before entering this fallback.
     use_full = (
@@ -827,282 +830,209 @@ def _compute_qdview_sweep(
     D_Euc_cm  = float(model.phys.D_euc_cm)
     D_Euc_Gpc = D_Euc_cm / GPC_TO_CM
 
-    N_q_view = 150
-    N_D_view = 100
-    # Display ranges are finite. A scale-free LF can put substantial mass
-    # below either lower endpoint, so it returns independently evaluated totals.
-    q_grid     = np.logspace(
-        math.log10(max(q_nr_val / 200.0, 1e-3)),
-        math.log10(q_nr_val),
-        N_q_view,
-    )
-    D_grid_cm  = np.logspace(
-        math.log10(D_Euc_cm / 1000.0),
-        math.log10(D_Euc_cm),
-        N_D_view,
-    )
-    D_grid_Gpc = D_grid_cm / GPC_TO_CM
+    selection = dict(q_min=q_min, D_min_cm=D_min_cm,
+                     s_fade=s_fade, s_rise=s_rise, s_mode=s_mode,
+                     rise_random_start=rise_random_start,
+                     fade_random_start=fade_random_start)
+    N_arr, t_arr = np.array([N_exp_fix]), np.array([t_cad_fix_s])
+    optical_cadence_valid = True
+    if optical_on:
+        _, cadence_mask = optical_survey_tcad_seconds(
+            t_arr, i_det=i_det, t_night_s=state["t_night_s"],
+            win_i_minus_one=model.win_i_minus_one)
+        optical_cadence_valid = bool(cadence_mask[0])
+    q_grid = np.geomspace(q_nr_val / 200., q_nr_val, 400)
+    D_grid_cm = np.geomspace(D_Euc_cm / 1000., D_Euc_cm, 400)
 
-    def _empty_payload() -> dict:
-        nans_q = [None] * N_q_view
-        nans_D = [None] * N_D_view
+    def _payload() -> dict:
         return {
-            "qdview_q_grid_flat":       _array_to_list(q_grid),
-            "qdview_Rq_cum_flat":       nans_q,
-            "qdview_Rq_diff_flat":      nans_q,
-            "qdview_D_grid_Gpc_flat":   _array_to_list(D_grid_Gpc),
-            "qdview_RD_cum_flat":       nans_D,
-            "qdview_RD_diff_flat":      nans_D,
-            "qdview_q_dec":             q_dec_val,
-            "qdview_q_j":               q_j_val,
-            "qdview_q_nr":              q_nr_val,
-            "qdview_D_Euc_Gpc":         D_Euc_Gpc,
-            "qdview_qmin_sidebar":      q_min,
-            "qdview_Dmin_Gpc_sidebar":  D_min_cm / GPC_TO_CM,
-            "qdview_total_rate_q":      None,
-            "qdview_total_rate_D":      None,
+            "qdview_q_grid_flat": _array_to_list(q_grid),
+            "qdview_D_grid_Gpc_flat": _array_to_list(D_grid_cm / GPC_TO_CM),
+            "qdview_Rq_cum_flat": [None] * len(q_grid),
+            "qdview_Rq_diff_flat": [None] * len(q_grid),
+            "qdview_RD_cum_flat": [None] * len(D_grid_cm),
+            "qdview_RD_diff_flat": [None] * len(D_grid_cm),
+            "qdview_q_dec": q_dec_val, "qdview_q_j": q_j_val,
+            "qdview_q_nr": q_nr_val, "qdview_D_Euc_Gpc": D_Euc_Gpc,
+            "qdview_qmin_sidebar": q_min,
+            "qdview_Dmin_Gpc_sidebar": D_min_cm / GPC_TO_CM,
+            "qdview_total_rate_q": None, "qdview_total_rate_D": None,
             "qdview_q_below_plot_fraction": None,
             "qdview_D_below_plot_fraction": None,
-            "qdview_regime_id":         None,
-            "qdview_N_fix":             N_exp_fix,
-            "qdview_t_cad_fix_s":       t_cad_fix_s,
-            "qdview_t_cad_fix_h":       t_cad_fix_s / 3600.0,
+            "qdview_q_med": None, "qdview_D_med_Gpc": None,
+            "qdview_q_i": None, "qdview_D_i_Gpc": None,
+            "qdview_q_Euc": None, "qdview_D_dec_Gpc": None,
+            "qdview_D_j_Gpc": None, "qdview_D_nr_Gpc": None,
+            "qdview_optical_on": optical_on,
+            "qdview_optical_subday": is_subday_optical,
+            "qdview_optical_cadence_valid": optical_cadence_valid,
+            "qdview_lf_on": model.lf is not None,
+            "qdview_regime_id": None,
+            "qdview_N_fix": N_exp_fix,
+            "qdview_t_cad_fix_s": t_cad_fix_s,
+            "qdview_t_cad_fix_h": t_cad_fix_s / 3600.,
         }
 
-    if optical_on:
-        _, valid = optical_survey_tcad_seconds(
-            np.array([t_cad_fix_s]), i_det=i_det, t_night_s=state["t_night_s"],
-            win_i_minus_one=model.win_i_minus_one,
-        )
-        if not bool(valid[0]):
-            return _empty_payload()
+    if not (math.isfinite(N_exp_fix) and N_exp_fix > 0
+            and math.isfinite(t_cad_fix_s) and t_cad_fix_s > 0):
+        return _payload()
+    if not optical_cadence_valid:
+        return _payload()
+    if approx_on and f_live_validity * t_cad_fix_s / N_exp_fix <= t_overhead_s:
+        return _payload()
 
-    # t_OH approximation validity — same predicate as in _compute_rate.
-    if approx_on and t_overhead_s > 0:
-        if f_live_validity * t_cad_fix_s / N_exp_fix <= t_overhead_s:
-            return _empty_payload()
+    # Both axes describe the same population, with BOTH sidebar cuts applied.
+    lograte, comps = model.rate_log10(i_det, N_arr, t_arr,
+                                     return_components=True, **selection)
+    if use_full and model.lf is None:
+        lograte = model.rate_log10_full_integral(i_det, N_arr, t_arr, **selection)
+    if isinstance(model.lf, PowerLawLuminosityFunction):
+        seed = model.lf_distributions(i_det, N_exp_fix, t_cad_fix_s,
+                                      full_integral=full_on, **selection)
+        total = float(seed["total_rate"])
+        qmed, Dmed = seed["q_med"], seed["D_med_cm"]
+    else:
+        total = float(10. ** lograte[0])
+        qm, dm = model.compute_medians(i_det, N_arr, t_arr,
+                                      full_integral=full_on, N_q=500, **selection)
+        qmed, Dmed = float(qm[0]), float(dm[0])
+    if not math.isfinite(total) or total <= 0:
+        return _payload()
+
+    qi = float(comps["q_i"][0])
+    Di = float(comps["D_i_cm"][0]) if model.lf is None else math.nan
+    # Nominal flux reference scales, before rise/fade or peak-time selection.
+    # An LF has no unique luminosity-dependent angle or distance horizon.
+    qEuc = Ddec = Dj = Dnr = math.nan
+    if model.lf is None:
+        qEuc = float(comps["q_Euc"][0])
+        Ddec = float(comps["D_dec_cm"][0])
+        flux_limit = float(comps["F_lim_Jy"][0])
+        Dj = D_Euc_cm * math.sqrt(model.derived.F_j_Jy / flux_limit)
+        Dnr = D_Euc_cm * math.sqrt(model.derived.F_nr_Jy / flux_limit)
+
+    def grid_with_edges(lower, upper, anchors):
+        # Resolve both sides of sharp cuts/horizons and include exact medians.
+        anchors = np.asarray(anchors, float).ravel()
+        anchors = anchors[np.isfinite(anchors) & (anchors >= lower) & (anchors <= upper)]
+        return np.unique(np.clip(np.r_[np.geomspace(lower, upper, 400),
+                                      anchors, anchors * (1 - 1e-10),
+                                      anchors * (1 + 1e-10)], lower, upper))
+
+    qlo = min(q_nr_val / 200., q_dec_val / 8., qmed / 8.)
+    Dlo = min(D_Euc_cm / 1000., Dmed / 8.)
+    qanchors = [q_min, qmed, q_dec_val, q_j_val, qi, qEuc, q_nr_val]
+    Danchors = [D_min_cm, Dmed, Di, Ddec, Dj, Dnr, D_Euc_cm]
+
+    def distance_grid(anchors):
+        grid = grid_with_edges(Dlo, D_Euc_cm, anchors)
+        if math.isfinite(Dnr) and 0 < Dnr < Dlo:
+            # Retain the existing resolution near the detected population,
+            # adding a short low-distance extension for the reference view.
+            low = Dnr / 1.15
+            extra = np.r_[np.geomspace(low, Dlo, 100), Dnr,
+                          Dnr * (1 - 1e-10), Dnr * (1 + 1e-10)]
+            grid = np.unique(np.r_[extra, grid])
+        return grid
 
     if isinstance(model.lf, PowerLawLuminosityFunction):
-        if not (math.isfinite(N_exp_fix) and N_exp_fix > 0
-                and math.isfinite(t_cad_fix_s) and t_cad_fix_s > 0):
-            return _empty_payload()
-        distribution = model.lf_distributions(
-            i_det, N_exp_fix, t_cad_fix_s,
-            full_integral=full_on, q_values=q_grid, D_values_cm=D_grid_cm,
-            q_min=q_min, D_min_cm=D_min_cm,
-            s_fade=s_fade, s_rise=s_rise, s_mode=s_mode,
-            rise_random_start=rise_random_start,
-            fade_random_start=fade_random_start,
-        )
-        total = float(distribution["total_rate"]) * f_night_mul
-        if not math.isfinite(total) or total <= 0:
-            return _empty_payload()
-        q_survival = np.asarray(distribution["q_survival"]) * f_night_mul
-        D_survival = np.asarray(distribution["D_survival"]) * f_night_mul
-        rid = model.regime_id_lf(
-            i_det, np.array([N_exp_fix]), np.array([t_cad_fix_s]),
-            q_min=q_min, D_min_cm=D_min_cm,
-            s_fade=s_fade, s_rise=s_rise, s_mode=s_mode,
-        )
-        payload = _empty_payload()
-        payload.update({
-            "qdview_Rq_cum_flat": _array_to_list(q_survival),
-            "qdview_Rq_diff_flat": _array_to_list(
-                np.asarray(distribution["dR_dq"]) * f_night_mul),
-            "qdview_RD_cum_flat": _array_to_list(D_survival),
-            "qdview_RD_diff_flat": _array_to_list(
-                np.asarray(distribution["dR_dD_per_cm"]) * GPC_TO_CM * f_night_mul),
-            "qdview_total_rate_q": total,
-            "qdview_total_rate_D": total,
-            "qdview_q_below_plot_fraction": float(np.clip(1.0 - q_survival[0] / total, 0, 1)),
-            "qdview_D_below_plot_fraction": float(np.clip(1.0 - D_survival[0] / total, 0, 1)),
-            "qdview_regime_id": _nan_to_none(np.asarray(rid).ravel()[0]),
-        })
-        return payload
-
-    # rate_log10 with return_components gives us the active regime + the scalars
-    # needed for the dominant-term R(q)/R(D) closed forms (q_E, q_i, D_dec, D_i, fO).
-    # We apply the D_min and fading-rate cross-filters here so the regime selection
-    # and fO are in the same context as the q-view, but the q_min sweep happens
-    # analytically below.
-    N_arr = np.array([N_exp_fix])
-    t_arr = np.array([t_cad_fix_s])
-    _, comps = model.rate_log10(
-        i_det, N_arr, t_arr,
-        q_min=0.0, D_min_cm=D_min_cm,
-        s_fade=s_fade, s_rise=s_rise, s_mode=s_mode,
-        return_components=True,
-    )
-
-    regime_keys = ("A1", "A2", "A3", "A4", "A5", "A6", "A7")
-    active = None
-    for k in regime_keys:
-        if bool(np.asarray(comps[k]).ravel()[0]):
-            active = k
-            break
-    if active is None:
-        return _empty_payload()
-
-    regime_id_val = float(regime_keys.index(active) + 1)
-    # Under the LF, report the dominant-contribution regime instead of the
-    # fiducial single-L classification (matches the surface coloring).
-    if getattr(model, "lf", None) is not None:
-        _rid_lf = float(np.asarray(model.regime_id_lf(
-            i_det, N_arr, t_arr,
-            q_min=q_min, D_min_cm=D_min_cm,
-            s_fade=s_fade, s_rise=s_rise, s_mode=s_mode,
-        )).ravel()[0])
-        if math.isfinite(_rid_lf):
-            regime_id_val = _rid_lf
-    fO_val    = float(np.asarray(comps["f_Omega"]).ravel()[0])
-    qE_val    = float(np.asarray(comps["q_Euc"]).ravel()[0])
-    qi_val    = float(np.asarray(comps["q_i"]).ravel()[0])
-    D_dec_val = float(np.asarray(comps["D_dec_cm"]).ravel()[0])
-    D_i_val   = float(np.asarray(comps["D_i_cm"]).ravel()[0])
-
-    theta_j = float(model.phys.theta_j_rad)
-    R_int   = float(model.phys.R_int_yr)
-    base    = 0.5 * fO_val * (theta_j ** 2) * R_int
-
-    q_max_map = {
-        "A1": q_nr_val,  "A2": qE_val,    "A3": qE_val,
-        "A4": q_nr_val,  "A5": qi_val,    "A6": qi_val,
-        "A7": q_dec_val,
-    }
-    q_max_val_orig = q_max_map[active]
-
-    # Apply the fading-rate cap to the active regime's q_max.  Phase mapping
-    # mirrors `rate_log10`: A1/A2/A4/A5 → Phase III, A3/A6/A7 → Phase II.
-    q_s_II_arr, q_s_III_arr = model._q_s_fading_caps(
-        i_det, np.array([t_cad_fix_s]), s_fade, s_mode,
-    )
-    q_s_II  = float(q_s_II_arr[0])
-    q_s_III = float(q_s_III_arr[0])
-    phase_for_regime = {
-        "A1": q_s_III, "A2": q_s_III, "A3": q_s_II,
-        "A4": q_s_III, "A5": q_s_III, "A6": q_s_II,
-        "A7": q_s_II,
-    }
-
-    # Rise-rate boundaries (mirrors `rate_log10`): qE_r for the flux-limited
-    # A1-A3, q_ri for the cadence-limited A4-A6, D_dec·η^{−1/2} for A7.  The
-    # dominant view keeps the separable regime form (single capped q_max and
-    # regime-constant D_eff), so the deep-cut on-axis max-term of the rate
-    # surface is not reproduced here — use full-integral mode for that corner.
-    rise_cap = float("inf")
-    D_dec_r_cm = float("inf")
-    if s_rise > 0.0:
-        F_lim_val = float(np.asarray(comps["F_lim_Jy"]).ravel()[0])
-        eta_a, ise_a = model._rise_eta(np.array([t_cad_fix_s]), s_rise)
-        with np.errstate(over="ignore", invalid="ignore"):
-            qE_r = float(model.q_Euc(np.array([eta_a[0] * F_lim_val]))[0])
-            q_ri = float(model.q_Euc(np.array(
-                [eta_a[0] * F_lim_val * (D_i_val / D_Euc_cm) ** 2]))[0])
-        D_dec_r_cm = D_dec_val * float(ise_a[0])
-        rise_cap = {"A1": qE_r, "A2": qE_r, "A3": qE_r,
-                    "A4": q_ri, "A5": q_ri, "A6": q_ri,
-                    "A7": float("inf")}[active]
-
-    q_max_val = min(q_max_val_orig, phase_for_regime[active], rise_cap)
-
-    if active in ("A1", "A2", "A3"):
-        D_norm_cubed_const = 1.0
-    elif active in ("A4", "A5", "A6"):
-        D_norm_cubed_const = (D_i_val / D_Euc_cm) ** 3
-    else:  # A7
-        D_norm_cubed_const = (min(D_dec_val, D_i_val, D_dec_r_cm) / D_Euc_cm) ** 3
-    D_eff_const_cm = (D_norm_cubed_const ** (1.0 / 3.0)) * D_Euc_cm
-
-    D_min_norm_cubed_sidebar = (D_min_cm / D_Euc_cm) ** 3
-    q_min_sq_sidebar         = q_min ** 2
-
-    # ── R(q) cumulative and differential ─────────────────────────────────────
-    if use_full:
-        q_internal, dRdq_internal = model.dR_dq_full_integral(
-            i_det, N_exp_fix, t_cad_fix_s,
-            q_min=0.0, D_min_cm=D_min_cm,
-            s_fade=s_fade, s_rise=s_rise, s_mode=s_mode,
-            rise_random_start=rise_random_start,
-            fade_random_start=fade_random_start, N_q=500,
-        )
-        dq = float(q_internal[1] - q_internal[0])
-        # Trapezoidal cumulative from the right: R(x) = ∫_x^{q_nr} dR/dq dq.
-        trapz_cells_q = 0.5 * (dRdq_internal[:-1] + dRdq_internal[1:]) * dq
-        cum_right_q   = np.zeros_like(dRdq_internal)
-        cum_right_q[:-1] = np.flip(np.cumsum(np.flip(trapz_cells_q)))
-        Rq_cum  = np.interp(q_grid, q_internal, cum_right_q)
-        Rq_diff = np.interp(q_grid, q_internal, dRdq_internal)
+        q_grid = grid_with_edges(qlo, q_nr_val, qanchors)
+        D_grid_cm = distance_grid(Danchors)
+        dist = model.lf_distributions(i_det, N_exp_fix, t_cad_fix_s,
+            full_integral=full_on, q_values=q_grid, D_values_cm=D_grid_cm, **selection)
+        Rq_cum, Rq_diff = dist["q_survival"], dist["dR_dq"]
+        RD_cum, RD_diff = dist["D_survival"], dist["dR_dD_per_cm"]
+    elif use_full:
+        q, deff, dmax, g_unc, prefactor, _ = model._D_eff_q_profile_scalar(
+            i_det, N_exp_fix, t_cad_fix_s, 500, q_min)
+        _, density = model.dR_dq_full_integral(
+            i_det, N_exp_fix, t_cad_fix_s, N_q=500, **selection)
+        q_grid = grid_with_edges(qlo, q_nr_val, np.r_[qanchors, q])
+        # The radial density jumps at sampled horizons. Include their edges
+        # instead of resampling a coarse linear-distance histogram.
+        if model.lf is None:
+            Danchors = np.r_[Danchors, deff * D_Euc_cm]
+            if s_rise > 0:
+                tp, tf, power, inverse_sqrt_eta = model._rise_fade_windows(
+                    q, i_det, t_arr, s_fade, s_rise, s_mode)
+                if not fade_random_start:
+                    tf = np.where(tf >= tp, np.inf, -np.inf)
+                width = np.clip(tf - tp, 0., t_cad_fix_s)
+                d0 = dmax * inverse_sqrt_eta
+                dc = d0 * (tp / (tp + width))**(1. / power) if rise_random_start else d0
+                Danchors = np.r_[Danchors, d0 * D_Euc_cm, dc * D_Euc_cm]
+        D_grid_cm = distance_grid(Danchors)
+        cells = .5 * (density[:-1] + density[1:]) * np.diff(q)
+        cumulative = np.r_[0., np.cumsum(cells)]
+        total = float(cumulative[-1])
+        idx = np.clip(np.searchsorted(q, q_grid, side="right") - 1, 0, len(q) - 2)
+        dx = q_grid - q[idx]
+        slope = (density[idx + 1] - density[idx]) / (q[idx + 1] - q[idx])
+        Rq_cum = np.maximum(total - cumulative[idx] - density[idx]*dx - .5*slope*dx**2, 0.)
+        Rq_diff = np.maximum(density[idx] + slope*dx, 0.)
+        Rq_diff[q_grid < q_min] = 0.
+        # Integrate D analytically before q, sharing the total-rate quadrature.
+        RD_cum = np.empty(len(D_grid_cm))
+        RD_diff = np.empty(len(D_grid_cm))
+        for j, distance in enumerate(D_grid_cm):
+            d = distance / D_Euc_cm
+            if model.lf is None:
+                volume = model._weighted_D_volume(q, dmax, deff, max(d, D_min_cm / D_Euc_cm),
+                    i_det, t_arr, s_fade, s_rise, s_mode,
+                    rise_random_start=rise_random_start, fade_random_start=fade_random_start)
+                weight = model._joint_survival(q, d, dmax, i_det, t_arr,
+                    s_fade, s_rise, s_mode, rise_random_start=rise_random_start,
+                    fade_random_start=fade_random_start) * (deff >= d)
+            else:
+                # Bounded-LF reference API (not exposed by the app).
+                volume = model._lf_weighted_D_volume(q, dmax, g_unc,
+                    max(d, D_min_cm / D_Euc_cm), i_det, t_arr, s_fade, s_rise, s_mode,
+                    rise_random_start=rise_random_start, fade_random_start=fade_random_start)
+                weight = model._lf_expected_pass_weight(d, dmax, g_unc, i_det,
+                    t_arr, s_fade, s_rise, s_mode, q=q,
+                    rise_random_start=rise_random_start, fade_random_start=fade_random_start)
+            RD_cum[j] = prefactor * np.trapezoid(np.where(q >= q_min, q * volume, 0.), q)
+            RD_diff[j] = (3 * prefactor / D_Euc_cm * d**2
+                * np.trapezoid(np.where(q >= q_min, q * weight, 0.), q)
+                if distance >= D_min_cm else 0.)
     else:
-        D_factor_q = max(D_norm_cubed_const - D_min_norm_cubed_sidebar, 0.0)
-        Rq_cum  = base * np.maximum(q_max_val ** 2 - q_grid ** 2, 0.0) * D_factor_q
-        Rq_diff = np.where(q_grid <= q_max_val,
-                           2.0 * q_grid * base * D_factor_q,
-                           0.0)
+        analytic_selection = {k: v for k, v in selection.items()
+                              if k not in ("rise_random_start", "fade_random_start")}
+        seed = analytic_marginals.distributions(model, i_det, N_exp_fix, t_cad_fix_s,
+                                                **analytic_selection)
+        q_grid = grid_with_edges(qlo, q_nr_val,
+            np.r_[qanchors, seed["q_breaks"], model._q_integration_grid(500, q_min)])
+        D_grid_cm = distance_grid(np.r_[Danchors, seed["D_breaks_cm"]])
+        dist = analytic_marginals.distributions(model, i_det, N_exp_fix, t_cad_fix_s,
+            q_values=q_grid, D_values_cm=D_grid_cm, **analytic_selection)
+        total, qmed, Dmed = dist["total_rate"], dist["q_med"], dist["D_med_cm"]
+        Rq_cum, Rq_diff = dist["q_survival"], dist["dR_dq"]
+        RD_cum, RD_diff = dist["D_survival"], dist["dR_dD_per_cm"]
 
-    # ── R(D) cumulative and differential ─────────────────────────────────────
-    if use_full:
-        D_grid_internal_cm, dRdD_internal = model.dR_dD_full_integral(
-            i_det, N_exp_fix, t_cad_fix_s,
-            q_min=q_min, D_min_cm=0.0,
-            s_fade=s_fade, s_rise=s_rise, s_mode=s_mode,
-            rise_random_start=rise_random_start,
-            fade_random_start=fade_random_start, N_q=500, N_D=200,
-        )
-        dD = float(D_grid_internal_cm[1] - D_grid_internal_cm[0])
-        trapz_cells_D = 0.5 * (dRdD_internal[:-1] + dRdD_internal[1:]) * dD
-        cum_right_D   = np.zeros_like(dRdD_internal)
-        cum_right_D[:-1] = np.flip(np.cumsum(np.flip(trapz_cells_D)))
-        RD_cum         = np.interp(D_grid_cm, D_grid_internal_cm, cum_right_D)
-        RD_diff_per_cm = np.interp(D_grid_cm, D_grid_internal_cm, dRdD_internal)
-        RD_diff        = RD_diff_per_cm * GPC_TO_CM   # → yr⁻¹ per Gpc
-    else:
-        q_factor_D     = max(q_max_val ** 2 - q_min_sq_sidebar, 0.0)
-        D_norm_cubed_x = (D_grid_cm / D_Euc_cm) ** 3
-        RD_cum  = base * q_factor_D * np.maximum(
-            D_norm_cubed_const - D_norm_cubed_x, 0.0
-        )
-        # Dominant-term dR/dD = 3D²/D_Euc³ · base · q_factor, in yr⁻¹/cm;
-        # convert to yr⁻¹/Gpc on the way out.
-        RD_diff_per_cm = np.where(
-            D_grid_cm <= D_eff_const_cm,
-            3.0 * (D_grid_cm ** 2) / (D_Euc_cm ** 3) * base * q_factor_D,
-            0.0,
-        )
-        RD_diff = RD_diff_per_cm * GPC_TO_CM
-
-    # f_night scaling — applies uniformly to cumulative and differential.
-    if is_subday_optical:
-        Rq_cum  = Rq_cum  * f_night_mul
-        Rq_diff = Rq_diff * f_night_mul
-        RD_cum  = RD_cum  * f_night_mul
-        RD_diff = RD_diff * f_night_mul
-
-    total_rate_q = float(Rq_cum[0]) if np.isfinite(Rq_cum[0]) else float("nan")
-    total_rate_D = float(RD_cum[0]) if np.isfinite(RD_cum[0]) else float("nan")
-
-    return {
-        "qdview_q_grid_flat":       _array_to_list(q_grid),
-        "qdview_Rq_cum_flat":       _array_to_list(Rq_cum),
-        "qdview_Rq_diff_flat":      _array_to_list(Rq_diff),
-        "qdview_D_grid_Gpc_flat":   _array_to_list(D_grid_Gpc),
-        "qdview_RD_cum_flat":       _array_to_list(RD_cum),
-        "qdview_RD_diff_flat":      _array_to_list(RD_diff),
-        "qdview_q_dec":             q_dec_val,
-        "qdview_q_j":               q_j_val,
-        "qdview_q_nr":              q_nr_val,
-        "qdview_D_Euc_Gpc":         D_Euc_Gpc,
-        "qdview_qmin_sidebar":      q_min,
-        "qdview_Dmin_Gpc_sidebar":  D_min_cm / GPC_TO_CM,
-        "qdview_total_rate_q":      _nan_to_none(total_rate_q),
-        "qdview_total_rate_D":      _nan_to_none(total_rate_D),
-        "qdview_regime_id":         regime_id_val,
-        "qdview_N_fix":             N_exp_fix,
-        "qdview_t_cad_fix_s":       t_cad_fix_s,
-        "qdview_t_cad_fix_h":       t_cad_fix_s / 3600.0,
-    }
+    rid = _regime_ids_1d(model, i_det, N_arr, t_arr, q_min=q_min, D_min_cm=D_min_cm,
+                         s_fade=s_fade, s_rise=s_rise, s_mode=s_mode)
+    payload = _payload()
+    payload.update({
+        "qdview_Rq_cum_flat": _array_to_list(np.asarray(Rq_cum) * f_night_mul),
+        "qdview_Rq_diff_flat": _array_to_list(np.asarray(Rq_diff) * f_night_mul),
+        "qdview_RD_cum_flat": _array_to_list(np.asarray(RD_cum) * f_night_mul),
+        "qdview_RD_diff_flat": _array_to_list(np.asarray(RD_diff) * GPC_TO_CM * f_night_mul),
+        "qdview_total_rate_q": total * f_night_mul,
+        "qdview_total_rate_D": total * f_night_mul,
+        "qdview_q_med": _nan_to_none(qmed),
+        "qdview_D_med_Gpc": _nan_to_none(Dmed / GPC_TO_CM),
+        "qdview_q_i": _nan_to_none(qi), "qdview_D_i_Gpc": _nan_to_none(Di / GPC_TO_CM),
+        "qdview_q_Euc": _nan_to_none(qEuc),
+        "qdview_D_dec_Gpc": _nan_to_none(Ddec / GPC_TO_CM),
+        "qdview_D_j_Gpc": _nan_to_none(Dj / GPC_TO_CM),
+        "qdview_D_nr_Gpc": _nan_to_none(Dnr / GPC_TO_CM),
+        "qdview_q_below_plot_fraction": float(np.clip(1 - Rq_cum[0] / total, 0, 1)),
+        "qdview_D_below_plot_fraction": float(np.clip(1 - RD_cum[0] / total, 0, 1)),
+        "qdview_regime_id": _nan_to_none(float(rid[0])),
+    })
+    return payload
 
 
-# ── Slice-only entry points (JS calls these on slice-slider drag) ───────────
 
 def compute_nslice(params, t_cad_fix_s) -> dict:
     """Return an N-slice payload only. Called from JS when the user drags the

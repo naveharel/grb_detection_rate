@@ -67,7 +67,7 @@ def _ref_rate(model_off, i_det, N, t, alpha, lmin, lmax, *, full,
     for s in s_vals:
         m = model_off._lf_scaled_copy(s)
         lr = (m.rate_log10_full_integral(i_det, N, t, **kw) if full
-              else m.rate_log10(i_det, N, t, **kw))
+              else m.rate_log10_dominant(i_det, N, t, **kw))
         vals.append(_lin(lr))
     vals = np.stack(vals).reshape(n_s, -1)
     out = np.trapezoid((w[:, None] / norm) * vals, ln_s, axis=0)
@@ -198,7 +198,7 @@ def test_degenerate_limit_reproduces_single_L(physics):
     for full in (False, True):
         for kw in [dict(), dict(s_fade=0.3, s_rise=0.3, q_min=1.5)]:
             f = (m_deg.rate_log10_full_integral if full else m_deg.rate_log10)
-            g = (m_off.rate_log10_full_integral if full else m_off.rate_log10)
+            g = (m_off.rate_log10_full_integral if full else m_off.rate_log10_dominant)
             got, want = _lin(f(2, N_PTS, T_PTS, **kw)), _lin(g(2, N_PTS, T_PTS, **kw))
             assert float(np.nanmax(_rel_err(got, want))) < 1e-6
 
@@ -209,7 +209,7 @@ def test_narrow_bracket_converges_to_single_L():
     m_nar = make_finite_cutoff_rate_model(**BASE, lf_on=True, lf_alpha=-2.0,
                             lf_log10_L_min=lL0 - 0.01, lf_log10_L_max=lL0 + 0.01)
     got = _lin(m_nar.rate_log10(2, N_PTS, T_PTS))
-    want = _lin(m_off.rate_log10(2, N_PTS, T_PTS))
+    want = _lin(m_off.rate_log10_dominant(2, N_PTS, T_PTS))
     assert float(np.nanmax(_rel_err(got, want))) < 5e-3
 
 
@@ -273,8 +273,8 @@ def _ref_marginals(model_off, i_det, Nv, tv, alpha, lmin, lmax, n_s=200, **kw):
 
 
 def _median_from_pdf(x, pdf):
-    c = np.cumsum(pdf)
-    return float(x[np.argmax(c / c[-1] >= 0.5)])
+    c = np.r_[0., np.cumsum(.5 * (pdf[:-1] + pdf[1:]) * np.diff(x))]
+    return float(np.interp(c[-1] / 2, c, x))
 
 
 @pytest.mark.parametrize("kw", [dict(), dict(s_fade=0.3, s_rise=0.3)],
@@ -335,7 +335,7 @@ def test_lf_regime_ids_match_reference():
     acc = np.zeros((7,) + N_PTS.shape)
     for s, wt in zip(s_vals, w):
         m = m_off._lf_scaled_copy(s)
-        R = _lin(m.rate_log10(2, N_PTS, T_PTS))
+        R = _lin(m.rate_log10_dominant(2, N_PTS, T_PTS))
         masks = m.region_masks(2, N_PTS, T_PTS)
         for k, key in enumerate(("A1", "A2", "A3", "A4", "A5", "A6", "A7")):
             acc[k] += np.where(masks[key], wt * dls * R, 0.0)

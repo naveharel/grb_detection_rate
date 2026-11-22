@@ -60,9 +60,4 @@ ZTF_PUBLIC_LEGACY = SurveyPreset(
 # Alias for the current public preset; historical figures use the named legacy.
 ZTF = ZTF_PUBLIC
 
-RUBIN = SurveyPreset(
-    key="rubin", label="Rubin", i_det=2, f_live=0.7, A_log=-7.0,
-    omega_exp_deg2=9.6, t_overhead_s=30.0, omega_srv_deg2=18000.0, optical=True,
-)
-
-PRESETS = {p.key: p for p in (ZTF_PUBLIC, ZTF_HC, RUBIN)}
+PRESETS = {p.key: p for p in (ZTF_PUBLIC, ZTF_HC)}

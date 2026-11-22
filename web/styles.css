@@ -242,6 +242,10 @@ details.acc-item[open] summary::after{transform:rotate(90deg)}
 /* ── Shared ctrl strip for R(q) + R(D) — stacks N_exp / t_cad / View rows */
 .shared-slice-ctrl{display:flex;flex-direction:column;flex-shrink:0}
 .shared-slice-ctrl.hidden{display:none}
+.qdview-note{padding:0 20px 8px;color:var(--text-mid);font-size:11px;line-height:1.5}
+.qdview-cadence-readout{display:flex;flex-direction:column;align-items:flex-end;gap:3px;flex-shrink:0}
+#qdview-optical-status{font-family:var(--font-mono);font-size:10px;color:var(--text-mid);max-width:180px;text-align:right}
+#qdview-optical-status.excluded{color:var(--coral)}
 /* Stacked .slice-ctrl rows: each row still gets its own top border, but the
    second/third rows skip the top border so the rows visually merge. */
 .shared-slice-ctrl > .slice-ctrl + .slice-ctrl{border-top:none;padding-top:0}

@@ -34,7 +34,7 @@ specifically need it.
 | Module | Purpose |
 |--------|---------|
 | `style` | AAS/ApJ style (`styles/grbpaper_aas.mplstyle`), `use_style()`, `figsize()`, palettes, color roles, regime colors |
-| `presets` | `SurveyPreset` mirror of `web/app.js` `PRESETS` (ZTF, Rubin) — keep in sync with `web/app.js` |
+| `presets` | `SurveyPreset` mirror of `web/app.js` `PRESETS` (ZTF public and high-cadence) — keep in sync with `web/app.js` |
 | `models` | `build_model_from_preset()`, `ztf_strategy_point()`, `n_exp_max()` |
 | `compute` | `q_median_at()`, `medians_at()`, `rate_at()`, `regime_id_at()`, `regime_family()` |
 | `overrides` | copy-on-write model surgery — vary quantities past the public API (e.g. `set_F_dec`) |

@@ -60,6 +60,7 @@ def _make_rate_model_cached(
     lf_alpha: float,
     lf_log10_A: float,
     finite_bounds: tuple[float, float] | None,
+    spectral_bounds: tuple[float, float] | None,
 ) -> DetectionRateModel:
     """Cached model construction — called only when parameters change."""
     p_val      = float(p)
@@ -105,7 +106,9 @@ def _make_rate_model_cached(
     elif finite_bounds is not None:
         lf = LuminosityFunction(float(lf_alpha), *finite_bounds)
     else:
-        lf = PowerLawLuminosityFunction(float(lf_alpha), float(lf_log10_A))
+        lf = PowerLawLuminosityFunction(float(lf_alpha), float(lf_log10_A),
+            **(dict(log10_L_min=spectral_bounds[0], log10_L_max=spectral_bounds[1])
+               if spectral_bounds is not None else {}))
     return DetectionRateModel(
         phys=phys, instrument=instrument, micro=micro,
         win_i_minus_one=bool(win_i_minus_one),
@@ -141,6 +144,7 @@ def _construct_rate_model(
     lf_alpha: float = -2.0,
     lf_log10_A: float = 0.0,
     finite_bounds: tuple[float, float] | None = None,
+    spectral_bounds: tuple[float, float] | None = None,
 ) -> DetectionRateModel:
     """Construct a rate model from the survey parameters exposed in the UI.
 
@@ -181,19 +185,23 @@ def _construct_rate_model(
         _r(lf_alpha),
         _r(lf_log10_A),
         finite_bounds,
+        spectral_bounds,
     )
 
 
-def make_rate_model(*, lf_on=False, lf_alpha=-2.0, lf_log10_A=0.0, **kwargs):
-    """Build the app model; LF on selects the unbounded luminosity-rate law.
+def make_rate_model(*, lf_on=False, lf_alpha=-2.0, lf_log10_A=0.0,
+                    lf_bounded=False, lf_log10_L_min=28., lf_log10_L_max=36., **kwargs):
+    """Build the app LF with optional bounds in L_nu(t_dec), in erg/s/Hz.
 
     A is independent of rho and refers to L_nu(t_dec)=1e32 erg/s/Hz.
-    Finite luminosity bounds belong only to make_finite_cutoff_rate_model.
+    Bounds truncate the intensity at fixed A; they never renormalize it.
     """
     if "finite_bounds" in kwargs:
         raise TypeError("Use make_finite_cutoff_rate_model for bounded reference calculations")
     return _construct_rate_model(lf_on=lf_on, lf_alpha=lf_alpha,
-                                 lf_log10_A=lf_log10_A, **kwargs)
+        lf_log10_A=lf_log10_A,
+        spectral_bounds=(float(lf_log10_L_min), float(lf_log10_L_max))
+                        if lf_on and lf_bounded else None, **kwargs)
 
 
 def make_finite_cutoff_rate_model(*, lf_on=True, lf_alpha=-2.0,
@@ -445,7 +453,7 @@ def _rate(
     rise_random_start: bool = True,
     fade_random_start: bool = True,
 ) -> np.ndarray:
-    """Dispatch to the full-integral or dominant-term rate method.
+    """Dispatch to the selected Exact or normal-mode rate method.
 
     The q_min / D_min_cm / s_fade / s_rise filters are applied inside the chosen rate
     method so R_total and the filters share the same approximation level.  At
@@ -453,7 +461,7 @@ def _rate(
 
     ``rise_random_start`` / ``fade_random_start`` select, per cut, the
     uniform-start survival weight (True) vs. the best-case hard boundary
-    (False) inside the full-integral path; they are inert in the dominant-term
+    (False) inside the full-integral path; they are inert in the normal-mode
     path (already hard boundaries).
     """
     if full_integral:
@@ -730,7 +738,7 @@ def maximize_log_surface_iterative(
     Parameters
     ----------
     full_integral : bool
-        If True, use ``rate_log10_full_integral`` instead of the dominant-term
+        If True, use ``rate_log10_full_integral`` instead of the normal-mode
         approximation.  Must match the flag used in ``compute_surface`` so the
         optimizer finds the maximum of the same surface that is displayed.
     q_min, D_min_cm : float, optional
