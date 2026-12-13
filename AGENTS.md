@@ -25,6 +25,7 @@ back unless asked. (Details: [docs/architecture.md](docs/architecture.md).)
 - **Plan mode**: When in plan mode, produce a plan file and get it approved before executing *any* code changes. Do not exit plan mode without an approved plan. After exiting plan mode and receiving user approval, then implement.
 - **Physics accuracy above all else** — read relevant code before proposing changes.
 - **Notation**: When in doubt, rely on the bachelor's project (Tier 1) for symbols, formulas, and regime names.
+- **New notation**: Use new notation sparingly, and only when it makes the explanation easier to read at first glance for someone already familiar with the notation in the sources. Prefer existing source notation and plain-language explanations over introducing shorthand symbols.
 - **HTML build flow**: after editing `build_standalone.py` or anything under `grb_detect/`, run `python build_standalone.py` to regenerate `grb_detection_rate.html`. The built HTML is checked in.
 - Minimal, focused changes — no over-engineering, no unsolicited refactors.
 - Ask before large architectural decisions.
