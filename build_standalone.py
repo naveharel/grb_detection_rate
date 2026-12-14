@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import math
 import pathlib
 import zipfile
@@ -100,8 +101,8 @@ _SLIDERS = [
     ('I',           'i',           2,      30,      1,      2,       [(2,'2'),(10,'10'),(20,'20'),(30,'30')]),
     ('FLIVE',       'flive',       0.01,   1,       0.001,  0.166,   [(0.01,'0.01'),(0.166,'0.166'),(0.5,'0.5'),(1,'1')]),
     ('ALOG',        'Alog',        -12,    -2,      0.01,   -4.68,   [(-12,'-12'),(-8,'-8'),(-4.68,'-4.68'),(-2,'-2')]),
-    ('OMEGAEXP',    'omegaexp',    1,      200,     1,      47,      [(1,'1'),(47,'47'),(100,'100'),(200,'200')]),
-    ('TOH',         'toh',         0,      30,      0.5,    0,       [(0,'0'),(15,'15'),(30,'30')]),
+    ('OMEGAEXP',    'omegaexp',    1,      250,     0.1,    47,      [(1,'1'),(47,'47'),(100,'100'),(200,'200'),(250,'250')]),
+    ('TOH',         'toh',         0,      60,      0.5,    0,       [(0,'0'),(15,'15'),(30,'30'),(60,'60')]),
     ('OMEGA_SRV',   'omega_srv',   100,    41253,   100,    41253,   [(100,'100'),(10000,'10k'),(15000,'15k'),(30000,'30k'),(41253,'41k')]),
     ('QMIN',        'qmin',        0,      14.5,    0.01,   0,       [(0,'0'),(1,'1'),(2,'2'),(5,'5'),(10,'10'),(14.5,'14.5')]),
     ('DMIN',        'Dmin',        0,      12,      0.01,   0,       [(0,'0'),(1,'1'),(4.55,'4.55'),(8,'8'),(12,'12')]),
@@ -164,6 +165,10 @@ def build() -> None:
 
     web = ROOT / "web"
     html = (web / "template.html").read_text(encoding="utf-8")
+    # Removing the optional catalog and rebuilding drops both LAST modes.
+    last_catalog = web / "last_presets.json"
+    last_presets = json.loads(last_catalog.read_text(encoding="utf-8")) if last_catalog.exists() else {}
+    html = html.replace("%%LAST_PRESETS%%", json.dumps(last_presets).replace("<", "\\u003c"))
     html = html.replace("%%STYLES%%", (web / "styles.css").read_text(encoding="utf-8"))
     html = html.replace("%%APP_JS%%", (web / "app.js").read_text(encoding="utf-8"))
     html = html.replace("%%PHYSICS_ZIP_B64%%", zip_b64)

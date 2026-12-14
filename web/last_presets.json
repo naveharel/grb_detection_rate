@@ -1,0 +1,28 @@
+{
+  "last_hc": {
+    "label": "LAST high-cadence",
+    "optical": true,
+    "i": 2,
+    "f_live": 0.25,
+    "t_night": 6,
+    "A_log": -4.12,
+    "nu_log": 14.75,
+    "t_oh": 50,
+    "omega_exp": 236.8,
+    "pointings": 6,
+    "cadence_s": 2700
+  },
+  "last_lc": {
+    "label": "LAST low-cadence",
+    "optical": true,
+    "i": 2,
+    "f_live": 0.25,
+    "t_night": 6,
+    "A_log": -4.12,
+    "nu_log": 14.75,
+    "t_oh": 50,
+    "omega_exp": 118.4,
+    "pointings": 24,
+    "cadence_s": 10800
+  }
+}

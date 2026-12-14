@@ -33,6 +33,8 @@ def build_model_from_preset(preset, *, toh_approx: bool = False, **physics_overr
     reproduced here; use standalone_bridge for the current ZTF observing blocks.
     """
     design = SurveyDesignParams(omega_survey_max_sr=preset.omega_srv_deg2 * DEG2_TO_SR)
+    if preset.nu_log10 is not None:
+        physics_overrides.setdefault("nu_log10", preset.nu_log10)
     t_oh = 0.0 if toh_approx else preset.t_overhead_s
     return make_rate_model(
         A_log=preset.A_log,

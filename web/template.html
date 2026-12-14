@@ -111,14 +111,14 @@
   <div class="param-block">
     <div class="param-row">
       <label class="param-label" for="omegaexp_slider" title="Single-exposure field of view of the instrument in square degrees">Ω<sub>exp</sub> [deg²]</label>
-      <input type="number" id="omegaexp_input" class="param-input" min="1" max="200" step="1" value="47">
+      <input type="number" id="omegaexp_input" class="param-input" min="1" max="250" step="0.1" value="47">
     </div>
     %%SLIDER_OMEGAEXP%%
   </div>
   <div class="param-block">
     <div class="param-row">
       <label class="param-label" for="toh_slider" title="Per-exposure overhead (readout, slew, settle) in seconds">t<sub>OH</sub> [sec]</label>
-      <input type="number" id="toh_input" class="param-input" min="0" max="30" step="0.5" value="0">
+      <input type="number" id="toh_input" class="param-input" min="0" max="60" step="0.5" value="0">
     </div>
     %%SLIDER_TOH%%
   </div>
@@ -460,6 +460,7 @@
 <script id="physics-zip" type="application/octet-stream">%%PHYSICS_ZIP_B64%%</script>
 
 <!-- ── Application JavaScript ────────────────────────────────────────────── -->
+<script id="last-presets" type="application/json">%%LAST_PRESETS%%</script>
 <script>
 %%APP_JS%%
 </script>

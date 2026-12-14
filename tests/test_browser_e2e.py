@@ -326,6 +326,46 @@ def test_ztf_observing_block_presets_switch_without_rounding(page):
     assert not page.evaluate("() => paramsMatchPreset('ztf_public')")
 
 
+@pytest.mark.skipif(not (REPO_ROOT / "web/last_presets.json").exists(), reason="Optional LAST presets absent")
+def test_last_presets_apply_complete_400_second_visits(page):
+    for key, fields, cadence_s, area in [
+        ("last_hc", 6, 2700, 236.8), ("last_lc", 24, 10800, 118.4),
+    ]:
+        select_preset(page, key)
+        assert not status_is_error(page), _status_text(page)
+        params = page.evaluate("() => readParams()")
+        assert params["optical_survey"] and params["i_det"] == 2
+        assert params["nu_log10"] == 14.75 and params["A_log"] == -4.12
+        assert params["omega_exp_deg2"] == area
+        assert params["f_live"] == 0.25 and params["t_night_h"] == 6
+        assert params["t_overhead_s"] == 50
+        assert page.evaluate("() => ['tslice-nfix-slider','qdview-nfix-slider'].map(_sliceValue)") == [fields] * 2
+        assert page.evaluate("() => ['nslice-tfix-slider','qdview-tfix-slider'].map(_sliceValue)") == [cadence_s] * 2
+        assert page.evaluate("() => _lastData.qdview_total_rate_q") > 0
+        exposure = page.evaluate("n => _lastData.N_sweep_t_exp_flat[_lastData.N_sweep_flat.indexOf(n)]", fields)
+        assert exposure == pytest.approx(400)
+        assert page.locator('#mg-ztf .metric-group-label').text_content() == 'LAST HC'
+        assert page.locator('#mg-hc .metric-group-label').text_content() == 'LAST LC'
+        points = {trace['name']: trace for trace in read_traces(page)
+                  if trace.get('type') == 'scatter3d' and trace.get('name')}
+        for label, n, hours, slot in [('LAST high-cadence', 6, 0.75, 'ztf'), ('LAST low-cadence', 24, 3, 'hc')]:
+            trace = points[label]
+            assert trace['x'] == [n] and trace['y'] == [hours]
+            assert page.locator('#m-R-' + slot).inner_text() == page.evaluate("r => fmtR(r) + ' /yr'", trace['z'][0])
+            if fields == n:
+                assert trace['z'][0] == pytest.approx(page.evaluate("() => _lastData.qdview_total_rate_q"))
+        for label, n, hours, suffix in [('ZTF public', 160, 2.94, 'ztf'), ('ZTF high-cadence', 53, 0.98, 'ztf_hc')]:
+            assert points[label]['x'] == [n] and points[label]['y'] == [hours]
+            assert points[label]['z'][0] > 0
+            assert points[label]['z'][0] == pytest.approx(page.evaluate("s => _lastData['R_' + s]", suffix))
+
+        select_preset(page, 'ztf_hc' if key == 'last_hc' else 'ztf_public')
+        assert page.evaluate("() => readParams().nu_log10") == 14.7
+
+    assert page.locator('#mg-ztf .metric-group-label').text_content() == 'ZTF public'
+    assert not any(t.get('name', '').startswith('LAST') for t in read_traces(page))
+
+
 def test_live_fraction_uses_strict_quarter_hour_budget_floor(page):
     select_preset(page, "ztf_public")
     open_accordion(page, "Constraints")

@@ -15,6 +15,8 @@ const CORAL = '#f87171';
 const VIOLET = '#a78bfa';   // ZTF high-cadence reference marker
 const GRAY_DIM = '#5a6b85'; // ZTF marker when current params differ from preset
 const ZMIN_LOG = -2;
+const PRESET_REFERENCE_TOOLTIP = 'Uses this survey’s preset instrument and cadence with the current GRB population and selection settings.';
+const ZTF_REFERENCE_TOOLTIP = 'Uses the current instrument and GRB settings at the ZTF reference point.';
 
 // Explicit Plasma colorscale (from plotly.colors.sequential.Plasma resolved via
 // plotly.express.colors.make_colorscale). Passing the explicit array — instead
@@ -32,19 +34,24 @@ const PLASMA_SCALE = [
   [1.0,                'rgb(240, 249, 33)'],
 ];
 
-// Presets set survey controls; ZTF also sets the effective observing window.
-// Constraints (omega_srv, s_fade, s_rise) and physics sliders are left alone,
-// same as any other field not listed in PRESET_MAP — no special-casing needed.
+// Presets set only their listed controls. The surveyed-area cap and selection
+// cuts remain user choices. LAST also supplies its optical band.
 // The two ZTF entries are the survey's two real observing modes (Ho et al.
 // 2022; Andreoni et al. 2021):
 //   public   — alternating 7,500 deg² halves of a 15,000 deg² footprint;
 //              2 visits in 4 h, t_cad = 0.98 * 4 h / 2 = 1.96 h.
 //   high-cad — ~2,500 deg², 6 visits in 6 h, t_cad = 0.98 h.
 // Both use f_live = 0.166 and give t_exp ≈ 29 s with 15 s overhead.
+const defaultNuLog = Number(document.getElementById('nu_log_slider').defaultValue);
 const PRESETS = {
-  ztf_public: {i:2, f_live:0.166, A_log:-4.68, omega_exp:47,  t_oh:15, t_night:4, optical:true},
-  ztf_hc:     {i:2, f_live:0.166, A_log:-4.68, omega_exp:47,  t_oh:15, t_night:6, optical:true},
+  ztf_public: {i:2, f_live:0.166, A_log:-4.68, omega_exp:47, t_oh:15, t_night:4, optical:true, pointings:160, cadence_s:7056, nu_log:defaultNuLog},
+  ztf_hc:     {i:2, f_live:0.166, A_log:-4.68, omega_exp:47, t_oh:15, t_night:6, optical:true, pointings:53, cadence_s:3528, nu_log:defaultNuLog},
 };
+const lastPresets = JSON.parse(document.getElementById('last-presets').textContent);
+for (const [key, preset] of Object.entries(lastPresets)) {
+  PRESETS[key] = preset;
+  document.getElementById('preset-select').add(new Option(preset.label, key));
+}
 // Map preset keys to DOM slider/switch IDs.
 const PRESET_MAP = {
   i:         'i_slider',
@@ -53,6 +60,7 @@ const PRESET_MAP = {
   omega_exp: 'omegaexp_slider',
   t_oh:      'toh_slider',
   t_night:   'tnight_slider',
+  nu_log:    'nu_log_slider',
 };
 let _activePresetKey = null;     // which preset is currently active (drift detection)
 let _presetApplying  = false;    // suppress drift detection while we apply a preset
@@ -60,6 +68,7 @@ let _presetApplying  = false;    // suppress drift detection while we apply a pr
 // ── State ──────────────────────────────────────────────────────────────────
 let pyodide = null;
 let pyComputeAll = null;
+let pyReferencePoints = null;
 let pyComputeNslice = null;
 let pyComputeTslice = null;
 let pyComputeQdview = null;
@@ -573,6 +582,11 @@ document.getElementById('preset-select').addEventListener('change', function() {
     if (p[k] === undefined) continue;
     _setSliderValue(domId, p[k]);
   }
+  if (p.nu_log !== undefined && _lfInactiveState) {
+    const frequency = String(p.nu_log);
+    _lfInactiveState.values.nu_log = {slider: frequency, input: frequency};
+    _lfInactiveState.l1dayOverride = false;
+  }
   // Optical toggle: drives t_night visibility
   const opticalSwitch = document.getElementById('optical-switch');
   const newOptical = !!p.optical;
@@ -584,11 +598,8 @@ document.getElementById('preset-select').addEventListener('change', function() {
   _presetApplying = false;
   updateGrbCounts();
   _updateTnightFloor();
-  if (key === 'ztf_public' || key === 'ztf_hc') {
-    const nmax = Math.floor(Number(document.getElementById('omega_srv_slider').value) / p.omega_exp);
-    const n = Math.min(nmax, key === 'ztf_public' ? 160 : 53);
-    _setStrategySliders(n, 0.98 * p.t_night * 3600 / (key === 'ztf_public' ? 2 : 6));
-  }
+  const nmax = Math.floor(Number(document.getElementById('omega_srv_slider').value) / p.omega_exp);
+  _setStrategySliders(Math.max(1, Math.min(nmax, p.pointings)), p.cadence_s);
   updateMagDisplay(); updateNexpMaxDisplay();
   _l1dayOverride = false; _updateL1dayNote();  // Presets return to the calculated luminosity.
   triggerUpdate();
@@ -602,14 +613,13 @@ document.getElementById('preset-select').addEventListener('change', function() {
 // (s_rise, s_fade) are also excluded: they are free user knobs, not part of a
 // survey's identity, so toggling them does not gray the marker. Used to gray the
 // ZTF metrics/markers when the current configuration is no longer that survey.
-const PRESET_MATCH_KEYS = ['i', 'f_live', 'A_log', 'omega_exp', 't_oh', 't_night'];
 function paramsMatchPreset(key) {
   const p = PRESETS[key];
   if (!p) return false;
   if (document.getElementById('optical-switch').checked !== !!p.optical) return false;
-  for (const k of PRESET_MATCH_KEYS) {
+  for (const [k, domId] of Object.entries(PRESET_MAP)) {
     if (p[k] === undefined) continue;
-    const cur = parseFloat(document.getElementById(PRESET_MAP[k]).value);
+    const cur = parseFloat(document.getElementById(domId).value);
     if (Math.abs(cur - p[k]) > 1e-9) return false;
   }
   return true;
@@ -618,22 +628,9 @@ function paramsMatchPreset(key) {
 // Drift detection: if the user edits any preset-controlled value, clear the preset dropdown.
 function _checkPresetDrift() {
   if (_presetApplying || _activePresetKey === null) return;
-  const p = PRESETS[_activePresetKey];
-  if (!p) return;
-  const sel = document.getElementById('preset-select');
-  const opticalSwitch = document.getElementById('optical-switch');
-  for (const [k, domId] of Object.entries(PRESET_MAP)) {
-    if (p[k] === undefined) continue;
-    const cur = parseFloat(document.getElementById(domId).value);
-    if (Math.abs(cur - p[k]) > 1e-9) {
-      _activePresetKey = null;
-      sel.value = 'none';
-      return;
-    }
-  }
-  if (opticalSwitch.checked !== !!p.optical) {
+  if (!paramsMatchPreset(_activePresetKey)) {
     _activePresetKey = null;
-    sel.value = 'none';
+    document.getElementById('preset-select').value = 'none';
   }
 }
 
@@ -922,10 +919,23 @@ async function runUpdate() {
   let data;
   try {
     const pyParams = pyodide.toPy(params);
-    const pyResult = pyComputeAll(pyParams);
-    data = pyResult.toJs({ dict_converter: Object.fromEntries });
-    pyResult.destroy();
-    pyParams.destroy();
+    try {
+      const pyResult = pyComputeAll(pyParams);
+      data = pyResult.toJs({ dict_converter: Object.fromEntries });
+      pyResult.destroy();
+      if (!data.error && _activePresetKey?.startsWith('last_')) {
+        const presets = pyodide.toPy(lastPresets);
+        try {
+          const points = pyReferencePoints(pyParams, presets);
+          data.referencePoints = points.toJs({dict_converter: Object.fromEntries});
+          points.destroy();
+        } finally {
+          presets.destroy();
+        }
+      }
+    } finally {
+      pyParams.destroy();
+    }
     if (!params.lf_on && data.F_nu_tdec_Jy > 0) {
       const [Lnu, Fdec] = _normalizationScales(params);
       data.L_nu_1day = Lnu * data.F_nu_tdec_Jy / Fdec;
@@ -1471,33 +1481,17 @@ function render3DSurface(data, params) {
     });
   }
 
-  // ZTF markers — the survey's two real observing modes. Each is grayed when
-  // the current parameters differ from its preset (it no longer represents the
-  // real survey), matching the top-row metric-group dimming.
-  const ztfMatch = paramsMatchPreset('ztf_public');
-  const hcMatch  = paramsMatchPreset('ztf_hc');
-  if (data.R_ztf != null && isFinite(data.R_ztf)) {
+  const references = surveyReferences(data);
+  for (const ref of references) {
+    if (ref.rate == null || !isFinite(ref.rate)) continue;
     traces.push({
-      type: 'scatter3d',
-      x: [data.N_ztf], y: [data.t_cad_ztf_h], z: [data.R_ztf],
-      mode: 'markers+text',
-      marker: {size: 9, color: ztfMatch ? CORAL : GRAY_DIM, symbol: 'circle',
-               opacity: ztfMatch ? 1.0 : 0.45},
-      text: ['ZTF public'], textposition: 'top center',
-      name: 'ZTF public',
-      hovertemplate: markerHover3D('ZTF public', data.t_exp_ztf_s, data.q_med_ztf, data.D_med_Gpc_ztf),
-    });
-  }
-  if (data.R_ztf_hc != null && isFinite(data.R_ztf_hc)) {
-    traces.push({
-      type: 'scatter3d',
-      x: [data.N_ztf_hc], y: [data.t_cad_ztf_hc_h], z: [data.R_ztf_hc],
-      mode: 'markers+text',
-      marker: {size: 9, color: hcMatch ? VIOLET : GRAY_DIM, symbol: 'square',
-               opacity: hcMatch ? 1.0 : 0.45},
-      text: ['ZTF HC'], textposition: 'top center',
-      name: 'ZTF high-cadence',
-      hovertemplate: markerHover3D('ZTF high-cadence', data.t_exp_ztf_hc_s, data.q_med_ztf_hc, data.D_med_Gpc_ztf_hc),
+      type: 'scatter3d', mode: 'markers+text',
+      x: [ref.n], y: [ref.cadence / 3600], z: [ref.rate],
+      marker: {size: 9, color: ref.dim ? GRAY_DIM : ref.color, symbol: ref.symbol,
+               opacity: ref.dim ? 0.45 : 1},
+      text: [ref.label], textposition: 'top center', name: ref.name,
+      hovertemplate: markerHover3D(data.referencePoints ? ref.name + '<br>' + ref.tooltip : ref.name,
+                                   ref.exposure, ref.q, ref.distance),
     });
   }
 
@@ -1506,8 +1500,7 @@ function render3DSurface(data, params) {
   // points still pass).
   const RmaxCands = [0.11];
   if (isFinite(data.R_opt)) RmaxCands.push(data.R_opt);
-  if (isFinite(data.R_ztf)) RmaxCands.push(data.R_ztf);
-  if (isFinite(data.R_ztf_hc)) RmaxCands.push(data.R_ztf_hc);
+  for (const ref of references) if (ref.rate > 0) RmaxCands.push(ref.rate);
   if (isFinite(data.R_surface_max) && data.R_surface_max > 0) RmaxCands.push(data.R_surface_max);
   const Rmax = Math.max(...RmaxCands);
 
@@ -2537,29 +2530,50 @@ window.addEventListener('resize', () => {
 });
 
 // ── Metrics bar update ─────────────────────────────────────────────────────
+// The bridge evaluates both ZTF references on the active surface.
+function surveyReferences(data) {
+  const refs = [
+    {key:'ztf_public', suffix:'ztf', label:'ZTF public', name:'ZTF public', color:CORAL, symbol:'circle'},
+    {key:'ztf_hc', suffix:'ztf_hc', label:'ZTF HC', name:'ZTF high-cadence', color:VIOLET, symbol:'square'},
+  ].map(ref => ({...ref, dim:!paramsMatchPreset(ref.key), tooltip:ZTF_REFERENCE_TOOLTIP,
+    rate:data['R_' + ref.suffix], n:data['N_' + ref.suffix],
+    cadence:data['t_cad_' + ref.suffix + '_s'], exposure:data['t_exp_' + ref.suffix + '_s'],
+    q:data['q_med_' + ref.suffix], distance:data['D_med_Gpc_' + ref.suffix]}));
+  if (data.referencePoints) {
+    for (const [key, barLabel, counterpart] of [['last_hc', 'LAST HC', 'ztf_hc'], ['last_lc', 'LAST LC', 'ztf_public']]) {
+      const label = PRESETS[key].label;
+      const {color, symbol} = refs.find(ref => ref.key === counterpart);
+      refs.push({...data.referencePoints[key], key, name:label, label, barLabel, color, symbol,
+                 dim:false, tooltip:PRESET_REFERENCE_TOOLTIP});
+    }
+  }
+  return refs;
+}
+
 function updateMetricsBar(data) {
   document.getElementById('m-R-opt').textContent     = fmtR(data.R_opt) + (data.R_opt != null ? ' /yr' : '');
   document.getElementById('m-tcad-opt').textContent  = fmtT(data.t_cad_opt_s);
   document.getElementById('m-N-opt').textContent     = fmtN(data.N_opt);
   document.getElementById('m-texp-opt').textContent  = fmtT(data.t_exp_opt_s);
-  document.getElementById('m-R-ztf').textContent     = fmtR(data.R_ztf) + (data.R_ztf != null ? ' /yr' : '');
-  document.getElementById('m-tcad-ztf').textContent  = fmtT(data.t_cad_ztf_s);
-  document.getElementById('m-N-ztf').textContent     = fmtN(data.N_ztf);
-  document.getElementById('m-texp-ztf').textContent  = fmtT(data.t_exp_ztf_s);
-  document.getElementById('m-R-hc').textContent      = fmtR(data.R_ztf_hc) + (data.R_ztf_hc != null ? ' /yr' : '');
-  document.getElementById('m-tcad-hc').textContent   = fmtT(data.t_cad_ztf_hc_s);
-  document.getElementById('m-N-hc').textContent      = fmtN(data.N_ztf_hc);
-  document.getElementById('m-texp-hc').textContent   = fmtT(data.t_exp_ztf_hc_s);
-
-  // Gray the ZTF groups when the current parameters no longer match their
-  // preset — the numbers then reflect ZTF's footprint under a different
-  // strategy/physics, not the real survey (same convention as the markers).
-  const ztfMatch = paramsMatchPreset('ztf_public');
-  const hcMatch  = paramsMatchPreset('ztf_hc');
-  document.getElementById('mg-ztf').classList.toggle('metric-dimmed', !ztfMatch);
-  document.getElementById('mg-hc').classList.toggle('metric-dimmed', !hcMatch);
+  const displayed = surveyReferences(data).slice(-2);
+  for (const [index, slot] of ['ztf', 'hc'].entries()) {
+    const ref = displayed[index];
+    const group = document.getElementById('mg-' + slot);
+    if (!group.dataset.ztfTitle) group.dataset.ztfTitle = group.title;
+    group.title = data.referencePoints ? PRESET_REFERENCE_TOOLTIP : group.dataset.ztfTitle;
+    const heading = group.querySelector('.metric-group-label');
+    const rate = document.getElementById('m-R-' + slot);
+    const accent = ref.color === VIOLET ? 'var(--violet)' : 'var(--coral)';
+    heading.style.color = rate.style.color = accent;
+    heading.textContent = ref.barLabel ?? ref.label;
+    group.classList.toggle('metric-dimmed', ref.dim);
+    rate.textContent = fmtR(ref.rate) + (ref.rate != null ? ' /yr' : '');
+    document.getElementById('m-tcad-' + slot).textContent = fmtT(ref.cadence);
+    document.getElementById('m-N-' + slot).textContent = fmtN(ref.n);
+    document.getElementById('m-texp-' + slot).textContent = fmtT(ref.exposure);
+  }
   const note = document.getElementById('metric-preset-note');
-  const anyDimmed = !ztfMatch || !hcMatch;
+  const anyDimmed = displayed.some(ref => ref.dim);
   note.hidden = !anyDimmed;
   if (anyDimmed) note.textContent = 'ⓘ dimmed = differs from preset';
 }
@@ -2671,6 +2685,26 @@ async function initPyodide() {
     setStatus('Preparing model…', true);
     await pyodide.runPythonAsync(`
 import standalone_bridge as _b
+def _ui_reference_points(params, presets):
+    points = {}
+    for key, preset in presets.items():
+        settings = dict(params, A_log=preset["A_log"], f_live=preset["f_live"],
+                        t_overhead_s=preset["t_oh"], t_night_h=preset["t_night"],
+                        omega_exp_deg2=preset["omega_exp"], optical_survey=preset["optical"],
+                        nu_log10=preset.get("nu_log", params["nu_log10"]))
+        state = _b._build_models(settings)
+        fields = min(preset["pointings"], int(state["N_exp_max"]))
+        cadence = preset["cadence_s"]
+        kwargs = _b._cr_kwargs_from_state(state)
+        del kwargs["color_on"]
+        rate, exposure, q, distance = _b._eval_point(
+            fields, cadence, state["i_det"], model_day=state["model_day"],
+            f_night=state["f_night"], **kwargs)
+        visible = rate >= 10 ** _b.ZMIN_DISPLAY_LOG10
+        points[key] = dict(n=fields, cadence=cadence, rate=rate if visible else None,
+                           exposure=exposure if visible else None, q=q, distance=distance)
+    return points
+
 def _ui_normalization_scales(params):
     model = _b._build_models(dict(params, lf_on=False, optical_survey=False,
                                  F_dec_override_Jy=None))["model_day"]
@@ -2679,6 +2713,7 @@ def _ui_normalization_scales(params):
 `);
 
     pyNormalizationScales = pyodide.globals.get('_ui_normalization_scales');
+    pyReferencePoints = pyodide.globals.get('_ui_reference_points');
     _initLuminosityDefault(defaultParams);
     const _sbMod = pyodide.globals.get('standalone_bridge');
     pyComputeAll    = _sbMod.compute_all;
