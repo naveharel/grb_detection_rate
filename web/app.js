@@ -8,8 +8,10 @@ const REGIME_LABELS = [
   'Cadence-limited · Range IV','Cadence-limited · Range III','Cadence-limited · Range II',
   'Flux-limited · Range I'
 ];
-const TCAD_TICKVALS_H = [1/3600, 1/60, 1, 6, 24, 168, 730, 8760];
-const TCAD_TICKTEXT   = ['1 sec','1 min','1 hr','6 hr','1 day','1 wk','1 mo','1 yr'];
+const TCAD_MIN_H = 1/60;
+const TCAD_MAX_H = 7 * 24;
+const TCAD_TICKVALS_H = [TCAD_MIN_H, 1, 6, 24, TCAD_MAX_H];
+const TCAD_TICKTEXT   = ['1 min','1 hr','6 hr','1 day','1 wk'];
 const AMBER = '#fbbf24';
 const CORAL = '#f87171';
 const VIOLET = '#a78bfa';   // ZTF high-cadence reference marker
@@ -978,6 +980,55 @@ function reshape(flat, rows, cols) {
   return out;
 }
 
+// Plotly connects vertices by row index. Align the solved ends of neighbouring
+// columns so a steep diagonal boundary reaches the floor without stair steps.
+// The base grid stays intact for CSV export and the discrete optical day lines.
+function alignSurfaceEdges(grid, data) {
+  const {nx, ny, X2d, Y2d, Z2d, tExp2d, qMed2d, dMed2d, regime2d} = grid;
+  const edges = data.surface_edges;
+  // Exclude the optical gap before aligning so the final within-night row
+  // stays at the observing-window limit for every column that reaches it.
+  const stop = data.day_line_shape[0] > 0
+    ? Y2d.findIndex(([h]) => h >= 24 || (data.gap_lo_h != null && h > data.gap_lo_h))
+    : -1;
+  const end = stop < 0 ? ny : stop;
+  const columns = Array.from({length: nx}, (_, c) =>
+    Array.from({length: end}, (_, r) => [
+      Y2d[r][c], Z2d[r][c], tExp2d[r][c], qMed2d[r][c], dMed2d[r][c], regime2d?.[r][c]
+    ]));
+  // Insert from high to low cadence to keep the bracket indices stable.
+  const crossings = new Set();
+  for (let i = edges.length - 1; i >= 0; --i) {
+    const [row, col, points] = edges[i];
+    crossings.add(Z2d[row][col] == null ? points[0] : points[points.length - 1]);
+    columns[col].splice(row + 1, 0, ...points);
+  }
+  for (const col of columns) {
+    // Trim only past solved endpoints. Retain interior gaps and hard masks.
+    const first = col.findIndex(p => p[1] != null);
+    if (first < 0) continue;
+    if (crossings.has(col[first])) col.splice(0, first);
+    const last = col.findLastIndex(p => p[1] != null);
+    if (crossings.has(col[last])) col.length = last + 1;
+  }
+  // Repeat existing vertices to pad shorter columns. No rate, position or
+  // hover value is interpolated or extrapolated here.
+  const rows = Math.max(...columns.map(col => col.length));
+  const values = Array.from({length: rows}, (_, r) =>
+    columns.map(col => col[Math.round(r * (col.length - 1) / (rows - 1))]));
+  const plane = index => values.map(row => row.map(point => point[index]));
+  grid.ny = rows;
+  grid.shape = [rows, nx];
+  grid.X2d = values.map(() => X2d[0]);
+  grid.Y2d = plane(0);
+  grid.Z2d = plane(1);
+  grid.Zlog2d = grid.Z2d.map(row => row.map(z => z == null ? null : Math.log10(z)));
+  grid.tExp2d = plane(2);
+  grid.qMed2d = plane(3);
+  grid.dMed2d = plane(4);
+  if (regime2d) grid.regime2d = plane(5);
+}
+
 // ── Hex → rgba(…) for regime-coloured overlays (matches _hex_to_rgba) ──────
 function hexToRgba(hex, alpha) {
   if (!hex || typeof hex !== 'string') return 'rgba(0,0,0,' + alpha + ')';
@@ -1016,6 +1067,7 @@ function buildSharedData(data) {
   shared.tExp2d = data.t_exp_flat    ? reshape(data.t_exp_flat,    ny, nx) : null;
   shared.qMed2d = data.q_med_flat    ? reshape(data.q_med_flat,    ny, nx) : null;
   shared.dMed2d = data.D_med_Gpc_flat ? reshape(data.D_med_Gpc_flat, ny, nx) : null;
+  if (data.surface_edges?.length) alignSurfaceEdges(shared, data);
 
   // Plotly's 3D Surface customdata is indexed [j, i, k] (transposed from the
   // (ny, nx, 3) per-cell tensor). Build (nx, ny, 3). Cells are pre-formatted
@@ -1023,8 +1075,8 @@ function buildSharedData(data) {
   if (shared.tExp2d && shared.qMed2d && shared.dMed2d) {
     const cd = new Array(nx);
     for (let j = 0; j < nx; j++) {
-      const col = new Array(ny);
-      for (let i = 0; i < ny; i++) {
+      const col = new Array(shared.ny);
+      for (let i = 0; i < shared.ny; i++) {
         col[i] = [cdNum(shared.tExp2d[i][j]), cdNum(shared.qMed2d[i][j]), cdNum(shared.dMed2d[i][j])];
       }
       cd[j] = col;
@@ -1446,8 +1498,8 @@ function render3DSurface(data, params) {
       surfacecolor: Zlog2dSurf,
       cmin: ZMIN_LOG, cmax: zmax,
       colorscale: PLASMA_SCALE, showscale: true, connectgaps: false,
-      lighting: {ambient: 0.75, diffuse: 0.75, specular: 0.08, roughness: 0.95},
-      lightposition: {x: 100, y: 200, z: 0},
+      // Directional lighting streaks on the thin triangles near the floor.
+      lighting: {ambient: 1, diffuse: 0, specular: 0},
       colorbar: {
         title: {text: 'R<sub>det</sub> [yr ⁻¹]', side: 'top'},
         x: 0.88, xanchor: 'left', thickness: 18, len: 0.80,
@@ -1541,6 +1593,7 @@ function render3DSurface(data, params) {
       xaxis: {title: 'N<sub>exp</sub>', type: 'log', gridcolor: grid3d, showbackground: false},
       yaxis: {
         title: 't<sub>cad</sub>', type: 'log',
+        range: [Math.log10(TCAD_MIN_H), Math.log10(TCAD_MAX_H)],
         tickvals: TCAD_TICKVALS_H, ticktext: TCAD_TICKTEXT,
         gridcolor: grid3d, showbackground: false,
       },
@@ -1903,8 +1956,7 @@ function renderTSlice(data) {
     : (data.N_opt != null && isFinite(data.N_opt) ? data.N_opt : null);
   const N_opt_col  = N_fix;
 
-  // Consume dedicated high-res t-slice sweeps (600 cont / 500 disc for
-  // optical, or 1500 cont + 0 disc for non-optical) computed by the bridge.
+  // The bridge supplies separate continuous and integer-day sweeps.
   const tContArr = data.t_cont_h_flat         || [];
   const rContArr = data.t_cont_R_flat         || [];
   const tecContArr = data.t_cont_t_exp_flat   || [];
@@ -1993,7 +2045,7 @@ function renderTSlice(data) {
     }
   }
 
-  // ── Discrete-day region: connecting lines + per-day markers ──────────────
+  // Day seven sits on the axis edge. Keep the whole marker visible there.
   if (hasDisc) {
     const ridFinite = ridDisc.some(v => v != null && isFinite(v));
     if (colorOn && ridFinite) {
@@ -2010,7 +2062,7 @@ function renderTSlice(data) {
         traces.push({
           type: 'scatter',
           x: [tDisc[k]], y: [rDisc[k]],
-          mode: 'markers',
+          mode: 'markers', cliponaxis: false,
           marker: {size: 6, color: col, line: {width: 1, color: 'white'}},
           showlegend: false,
           customdata: [cdDisc[k]],
@@ -2022,7 +2074,7 @@ function renderTSlice(data) {
       traces.push({
         type: 'scatter', x: tDisc, y: rDisc,
         customdata: cdDisc,
-        mode: 'markers+lines',
+        mode: 'markers+lines', cliponaxis: false,
         marker: {size: 5, color: accent, line: {width: 1, color: 'white'}},
         line: {color: hexToRgba('#6d9eff', 0.4), width: 1.5},
         showlegend: false,
@@ -2059,7 +2111,7 @@ function renderTSlice(data) {
     if (rSrc != null && isFinite(rSrc) && rSrc > 0) {
       traces.push({
         type: 'scatter', x: [tSrc], y: [rSrc],
-        mode: 'markers',
+        mode: 'markers', cliponaxis: false,
         marker: {size: 12, color: AMBER, symbol: 'diamond', line: {width: 1.5, color: 'white'}},
         name: 'Opt. t<sub>cad</sub>',
         customdata: [cdSrc || [cdNum(N_opt_col, 4), '—', '—', '—']],
@@ -2147,9 +2199,7 @@ function renderTSlice(data) {
     references.push({x: tOptH, label: 't<sub>cad,opt</sub>', color: AMBER});
   }
 
-  // Explicit axis ranges — combine cont + disc regions; otherwise Plotly.js's
-  // autorange + fixed TCAD_TICKVALS_H widens the axis to ~[1 sec, 1 yr] even
-  // when data only spans an hour or two.
+  // Fit both regions without padding the axis beyond the cadence limit.
   const xPadT = 0.05, yPadT = 0.1;
   const tAll = hasCont ? (hasDisc ? tCont.concat(tDisc) : tCont) : (hasDisc ? tDisc : []);
   const rAll = hasCont ? (hasDisc ? rCont.concat(rDisc) : rCont) : (hasDisc ? rDisc : []);
@@ -2158,7 +2208,8 @@ function renderTSlice(data) {
     let tLo = Infinity, tHi = -Infinity;
     for (const t of tAll) { if (t > 0) { if (t < tLo) tLo = t; if (t > tHi) tHi = t; } }
     if (isFinite(tLo) && isFinite(tHi) && tLo > 0 && tHi > 0) {
-      xRangeT = [Math.log10(tLo) - xPadT, Math.log10(tHi) + xPadT];
+      xRangeT = [Math.max(Math.log10(tLo) - xPadT, Math.log10(TCAD_MIN_H)),
+                 Math.min(Math.log10(tHi) + xPadT, Math.log10(TCAD_MAX_H))];
     }
   }
   if (rAll.length > 0) {
@@ -2177,15 +2228,18 @@ function renderTSlice(data) {
     template: dark ? 'plotly_dark' : 'plotly_white',
     paper_bgcolor: plotBg(), plot_bgcolor: plotBg(),
     font: {family: "'JetBrains Mono','Cascadia Code',monospace", color: fontCol(), size: 12},
-    margin: {l: 64, r: 24, b: 48, t: 64},
+    margin: {l: 72, r: 24, b: 48, t: 64},
     xaxis: Object.assign(
       {title: 't<sub>cad</sub>', type: 'log',
+       minallowed: Math.log10(TCAD_MIN_H), maxallowed: Math.log10(TCAD_MAX_H),
        tickvals: TCAD_TICKVALS_H, ticktext: TCAD_TICKTEXT,
        showgrid: true, gridcolor: gridColLight()},
       xRangeT ? {range: xRangeT, autorange: false} : {autorange: true},
     ),
     yaxis: Object.assign(
-      {title: 'R<sub>det</sub> [yr ⁻¹]', type: 'log', showgrid: true, gridcolor: gridColLight()},
+      // Leave the tick labels clear of an optimum at the one-minute edge.
+      {title: 'R<sub>det</sub> [yr ⁻¹]', type: 'log', ticklabelstandoff: 8,
+       showgrid: true, gridcolor: gridColLight()},
       yRangeT ? {range: yRangeT, autorange: false} : {autorange: true},
     ),
     showlegend: false,

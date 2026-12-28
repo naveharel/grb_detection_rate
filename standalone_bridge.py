@@ -17,6 +17,8 @@ import numpy as np
 from grb_detect.constants import DAY_S, DEG2_TO_SR
 from grb_detect.params import GPC_TO_CM, SurveyDesignParams, SurveyStrategy
 from grb_detect.core import (
+    TCAD_MIN_S,
+    TCAD_MAX_S,
     ZMIN_DISPLAY_LOG10,
     build_N_exp_grid,
     build_tcad_grid,
@@ -645,6 +647,81 @@ def _cr_kwargs_from_state(state: dict) -> dict:
     )
 
 
+def _surface_floor_samples(state, fields, cadences, plotted):
+    """Find display-floor crossings at fixed field count on continuous cadences.
+
+    Return [row, column, points] in grid order. Each list of points belongs
+    between row and row + 1 and is sorted by increasing cadence.
+    """
+    optical = state["optical_on"]
+    model = state["model_night"] if optical else state["model_day"]
+    i = state["i_det"]
+    if optical:
+        # A night ends abruptly. Never bisect into the gap or between day lines.
+        limit = optical_continuous_limit_s(i, state["t_night_s"], model.win_i_minus_one)
+        plotted = plotted[(cadences < DAY_S) & (cadences <= limit)]
+    visible = np.isfinite(plotted)
+    row, col = np.nonzero(visible[:-1] != visible[1:])
+    if not row.size:
+        return []
+
+    # Orient each bracket from a displayed point to its hidden neighbour.
+    # There can be more than one crossing in the same column.
+    left_visible = visible[row, col]
+    anchor = np.where(left_visible, row, row + 1)
+    inside = cadences[anchor]
+    outside = cadences[np.where(left_visible, row + 1, row)]
+    z = plotted[anchor, col]
+    n = fields[col]
+    # Start no earlier than the actual exposure budget permits, including
+    # when the rate itself uses the zero-overhead approximation.
+    cutoff = n * state["t_overhead_s"] / model.instrument.f_live
+    outside = np.maximum(outside, cutoff)
+
+    selections = {key: state[key] for key in (
+        "q_min", "D_min_cm", "s_fade", "s_rise", "s_mode",
+        "rise_random_start", "fade_random_start")}
+    scale = np.log10(state["f_night"]) if optical else 0.0
+    floor = ZMIN_DISPLAY_LOG10
+    tolerance = 1e-5  # dex, always approach from the visible side
+    # Keep samples separated by at least 0.2 dex from the bisection itself.
+    # Evaluate medians only once, for the points we will draw.
+    history = [[] for _ in row]
+    last = z.copy()
+    for _ in range(np.finfo(float).nmant):
+        mid = (inside + outside) / 2
+        active = np.flatnonzero((z > floor + tolerance) & (mid != inside) & (mid != outside))
+        if not active.size:
+            break
+        trial = _rate(model, i, n[active], mid[active], state["full_on"], **selections) + scale
+        good = np.isfinite(trial) & (trial >= floor)
+        keep = active[good]
+        outside[active[~good]] = mid[active[~good]]
+        inside[keep], z[keep] = mid[keep], trial[good]
+        for k in keep[(last[keep] - z[keep] >= 0.2) & (z[keep] > floor + 0.1)]:
+            history[k].append(inside[k])
+            last[k] = z[k]
+
+    # A discontinuity or an unresolvable crossing must not create a curtain.
+    solved = np.flatnonzero((z <= floor + tolerance) & (inside != cadences[anchor]))
+    if not solved.size:
+        return []
+    times = [sorted(history[k] + [inside[k]]) for k in solved]
+    lengths = [len(ts) for ts in times]
+    t = np.concatenate(times)
+    rate, exposure, q, distance, regime = _compute_rate(
+        model, i, np.repeat(n[solved], lengths), t, t_cad_scalar=0.0,
+        f_night_val=state["f_night"], **_cr_kwargs_from_state(state))
+    samples = np.column_stack((t / 3600, rate, exposure, q, distance, regime))
+    edges = []
+    for k, group in zip(solved, np.split(samples, np.cumsum(lengths)[:-1])):
+        points = [list(map(_nan_to_none, point)) for point in group
+                  if point[1] >= 10**floor and np.all(np.isfinite(point[:5]))]
+        if points and min(p[1] for p in points) <= 10**(floor + tolerance):
+            edges.append([int(row[k]), int(col[k]), points])
+    return edges
+
+
 def _canonical_cadence_s(value: float) -> float:
     """Remove log/exp roundoff at exact second anchors, including integer days."""
     if math.isfinite(value) and math.isclose(value, round(value), rel_tol=1e-14, abs_tol=1e-10):
@@ -714,7 +791,7 @@ def _compute_tslice_sweep(state: dict, N_fix: float) -> dict:
         # Continuous region (sub-night; force f_night scaling via t_cad_scalar=0.0)
         t_cont_max_s = min(optical_continuous_limit_s(i_det, t_night_s, model_day.win_i_minus_one),
                            np.nextafter(float(DAY_S), 0.0))
-        t_cont = build_tcad_grid(10.0, t_cont_max_s, 600)
+        t_cont = build_tcad_grid(TCAD_MIN_S, t_cont_max_s, 600)
         N_cont = np.full_like(t_cont, N_fix)
         R_c, t_exp_c, q_med_c, D_med_Gpc_c, rid_c = _compute_rate(
             model_night, i_det, N_cont, t_cont,
@@ -729,7 +806,7 @@ def _compute_tslice_sweep(state: dict, N_fix: float) -> dict:
         t_cont_regime_flat    = _array_to_list(rid_c)
 
         # Discrete region (integer days; no f_night scaling via t_cad_scalar=DAY_S)
-        n_max_days = min(500, int(np.floor(1e8 / DAY_S)))
+        n_max_days = int(TCAD_MAX_S // DAY_S)
         t_disc = np.arange(1, n_max_days + 1, dtype=float) * DAY_S
         N_disc = np.full_like(t_disc, N_fix)
         R_d, t_exp_d, q_med_d, D_med_Gpc_d, rid_d = _compute_rate(
@@ -745,7 +822,7 @@ def _compute_tslice_sweep(state: dict, N_fix: float) -> dict:
         t_disc_regime_flat    = _array_to_list(rid_d)
     else:
         # Non-optical: single logspace sweep, 1500 points, no f_night scaling.
-        t_sweep = build_tcad_grid(1.0, 1e8, 1500)
+        t_sweep = build_tcad_grid(TCAD_MIN_S, TCAD_MAX_S, 1500)
         N_fixed = np.full_like(t_sweep, N_fix)
         R_s, t_exp_s, q_med_s, D_med_Gpc_s, rid_s = _compute_rate(
             model_day, i_det, N_fixed, t_sweep,
@@ -1146,6 +1223,7 @@ def compute_all(params) -> dict:
             q_med_g     = np.where(invalid, np.nan, q_med_g)
             D_med_Gpc_g = np.where(invalid, np.nan, D_med_Gpc_g)
 
+        surface_edges = _surface_floor_samples(state, X[0], Y_s[:, 0], Z_plot) if X.size else []
         Y_h   = Y_s / 3600.0
         R_lin = np.where(np.isfinite(Z_plot), 10.0 ** Z_plot, np.nan)
         _prof_t0 = _prof_add("surface", _prof_t0)
@@ -1165,10 +1243,11 @@ def compute_all(params) -> dict:
                     f_eff = _f_day
                 return f_eff * t_arr / N_arr > _toh0
 
+        t_min_log, t_max_log = math.log10(TCAD_MIN_S), math.log10(TCAD_MAX_S)
         N_opt, t_cad_opt_s, log10R_opt = maximize_log_surface_iterative(
             model_day, model_night, i_det,
             x_min=0.0, x_max=math.log10(N_exp_max),
-            y_min=0.0, y_max=8.0,
+            y_min=t_min_log, y_max=t_max_log,
             optical_survey=optical_on, t_night_s=t_night_s,
             full_integral=full_on, q_min=q_min, D_min_cm=D_min_cm,
             s_fade=s_fade, s_rise=s_rise, s_mode=s_mode,
@@ -1241,7 +1320,7 @@ def compute_all(params) -> dict:
         default_nfix_log = math.log10(N_opt) if math.isfinite(N_opt) and N_opt > 0 else 2.0
         nslice_tfix_log = float(params.get("nslice_tfix_log", default_tfix_log))
         tslice_nfix_log = float(params.get("tslice_nfix_log", default_nfix_log))
-        t_cad_fix_s = 10.0 ** nslice_tfix_log
+        t_cad_fix_s = 10.0 ** min(max(nslice_tfix_log, t_min_log), t_max_log)
         N_fix       = 10.0 ** tslice_nfix_log
 
         nslice_payload = _compute_nslice_sweep(state, t_cad_fix_s)
@@ -1253,7 +1332,7 @@ def compute_all(params) -> dict:
         qdview_nfix_log = float(params.get("qdview_nfix_log", default_nfix_log))
         qdview_tfix_log = float(params.get("qdview_tfix_log", default_tfix_log))
         qdview_N_fix    = 10.0 ** qdview_nfix_log
-        qdview_t_fix_s  = 10.0 ** qdview_tfix_log
+        qdview_t_fix_s  = 10.0 ** min(max(qdview_tfix_log, t_min_log), t_max_log)
         qdview_payload  = _compute_qdview_sweep(state, qdview_N_fix, qdview_t_fix_s)
         _prof_t0 = _prof_add("qdview", _prof_t0)
 
@@ -1339,6 +1418,7 @@ def compute_all(params) -> dict:
             "q_med_flat":       _array_to_list(q_med_g),
             "D_med_Gpc_flat":   _array_to_list(D_med_Gpc_g),
             "shape":        list(X.shape),
+            "surface_edges": surface_edges,
             "N_opt":        _nan_to_none(N_opt),
             "t_cad_opt_h":  _nan_to_none(t_cad_opt_s / 3600.0 if math.isfinite(t_cad_opt_s) else math.nan),
             "t_cad_opt_s":  _nan_to_none(t_cad_opt_s),

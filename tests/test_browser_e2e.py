@@ -34,6 +34,7 @@ import os
 import pathlib
 import subprocess
 import sys
+from bisect import bisect_left
 
 import pytest
 
@@ -250,8 +251,67 @@ def preset_options(page) -> list[str]:
 
 def test_app_loads_without_error(page):
     assert not status_is_error(page), f"error on load: {_status_text(page)}"
+    assert page.locator("#toh_input").input_value() == "15"
+    assert page.locator('[data-id="toh"] .cs-mark-dflt').inner_text() == "15"
+    assert page.evaluate("() => readParams().t_overhead_s") == 15
+    exposure, budget = page.evaluate("""() => [
+        _lastData.t_exp_opt_s, readParams().f_live * _lastData.t_cad_opt_s / _lastData.N_opt
+    ]""")
+    assert exposure == pytest.approx(budget - 15)
     traces = read_traces(page)
     assert any(t.get("type") == "surface" for t in traces), "no surface trace drawn"
+
+
+def test_surface_reaches_rate_floor_at_fixed_pointings(page):
+    assert not status_is_error(page), _status_text(page)
+    surface = next(t for t in read_traces(page) if t["type"] == "surface")
+    # At 40 fields the floor is only about 17 ms past the overhead cutoff.
+    samples = [(y * 3600, z) for xs, ys, zs in zip(surface["x"], surface["y"], surface["z"])
+               for x, y, z in zip(xs, ys, zs) if x == 40 and z is not None]
+    cadence, rate = min(samples)
+    assert rate == pytest.approx(0.01, rel=1e-4)
+    assert cadence == pytest.approx(3614.47528, abs=1e-4)
+    assert any(0.02 < r < 1 for t, r in samples if t < 3700)
+
+    # A fixed observing window must end along one row, independent of the
+    # number of floor samples needed in each column.
+    select_preset(page, "ztf_public")
+    surface = next(t for t in read_traces(page) if t["type"] == "surface")
+    assert all(y == 4 for y in surface["y"][-1])
+    assert any(z is not None for z in surface["z"][-1])
+
+
+def test_one_minute_to_one_week_cadence_limits(page):
+    assert not status_is_error(page), _status_text(page)
+    for tab, slider, field in [
+        ("nslice", "nslice-tfix", "t_cad_fix_s"),
+        ("qview", "qdview-tfix", "qdview_t_cad_fix_s"),
+    ]:
+        page.locator(f'[data-tab="{tab}"]').click()
+        thumb = page.locator(f'[data-id="{slider}"] .cs-thumb')
+        thumb.press("Home")
+        wait_for_compute(page)
+        assert page.evaluate("field => _lastData[field]", field) == 60
+        assert float(thumb.get_attribute("aria-valuemin")) == pytest.approx(math.log10(60))
+        thumb.press("End")
+        wait_for_compute(page)
+        assert page.evaluate("field => _lastData[field]", field) == 604800
+        assert float(thumb.get_attribute("aria-valuemax")) == pytest.approx(math.log10(604800))
+
+    page.locator('[data-tab="tslice"]').click()
+    for plot, axis in [("plot-3d", "scene.yaxis"), ("plot-tslice", "xaxis")]:
+        ticks, limits = page.locator(f"#{plot}").evaluate(
+            f"el => [el._fullLayout.{axis}.tickvals, el._fullLayout.{axis}.range]")
+        assert min(ticks) == 1/60
+        assert max(ticks) == 168
+        assert limits[0] >= math.log10(1/60) - 1e-10
+        assert limits[1] <= math.log10(168) + 1e-10
+
+    select_preset(page, "ztf_public")
+    set_number_input(page, "Alog", -10)
+    assert page.evaluate("() => _lastData.t_cad_opt_h") == 168
+    assert page.locator("#plot-tslice").evaluate("""el => el._fullData.some(
+        t => t.marker?.symbol === 'diamond' && t.x[0] === 168 && !t.cliponaxis)""")
 
 
 def test_exact_cadence_anchors_and_window_switch(page):
@@ -260,7 +320,7 @@ def test_exact_cadence_anchors_and_window_switch(page):
     page.locator('[data-tab="nslice"]').click()
     thumb = page.locator('[data-id="nslice-tfix"] .cs-thumb')
     thumb.press("Home")
-    for _ in range(9):
+    for _ in range(10):
         thumb.press("ArrowRight")
     wait_for_compute(page)
     assert page.evaluate("() => _lastData.t_cad_fix_s") == 3600
@@ -357,8 +417,8 @@ def test_last_presets_apply_complete_400_second_visits(page):
             assert not page.locator('#mg-' + slot).get_attribute('title')
             # Both LAST coordinates are sampled exactly at the default grid
             # resolution. Require full precision even for the inactive marker.
-            row = next(i for i, ys in enumerate(surface['y']) if ys[0] == hours)
-            column = surface['x'][row].index(n)
+            column = surface['x'][0].index(n)
+            row = next(i for i, ys in enumerate(surface['y']) if ys[column] == hours)
             assert trace['z'][0] == pytest.approx(surface['z'][row][column], rel=1e-9)
             assert (trace['marker']['opacity'] < 1) == (fields != n)
             assert page.locator('#mg-' + slot).evaluate(
@@ -620,25 +680,21 @@ def test_luminosity_override_conversion_and_reset(page, theta_j):
 
 
 def _bilinear_interp(x_grid, y_grid, z_grid, x, y):
-    """z_grid[row][col] with y_grid[row][0] varying by row, x_grid[0][col]
-    varying by col (Plotly's row-major surface convention)."""
+    """Each fixed field count now has its own cadence samples at the floor."""
+    def interpolate(coords, values, target):
+        hi = bisect_left(coords, target)
+        if hi == len(coords):
+            return None
+        if coords[hi] == target:
+            return values[hi]
+        if hi == 0 or values[hi - 1] is None or values[hi] is None:
+            return None
+        fraction = (target - coords[hi - 1]) / (coords[hi] - coords[hi - 1])
+        return values[hi - 1] + fraction * (values[hi] - values[hi - 1])
+
     xs = x_grid[0]
-    ys = [row[0] for row in y_grid]
-    if x < min(xs) or x > max(xs) or y < min(ys) or y > max(ys):
-        return None
-    ix = max(0, min(len(xs) - 2, next(i for i in range(len(xs) - 1) if xs[i] <= x <= xs[i + 1])))
-    iy = max(0, min(len(ys) - 2, next(i for i in range(len(ys) - 1) if ys[i] <= y <= ys[i + 1])))
-    x0, x1 = xs[ix], xs[ix + 1]
-    y0, y1 = ys[iy], ys[iy + 1]
-    z00, z01 = z_grid[iy][ix], z_grid[iy][ix + 1]
-    z10, z11 = z_grid[iy + 1][ix], z_grid[iy + 1][ix + 1]
-    if None in (z00, z01, z10, z11) or x1 == x0 or y1 == y0:
-        return None
-    tx = (x - x0) / (x1 - x0)
-    ty = (y - y0) / (y1 - y0)
-    z0 = z00 + tx * (z01 - z00)
-    z1 = z10 + tx * (z11 - z10)
-    return z0 + ty * (z1 - z0)
+    rates = [interpolate(ys, zs, y) for ys, zs in zip(zip(*y_grid), zip(*z_grid))]
+    return interpolate(xs, rates, x)
 
 
 def _linear_interp_on_dayline(day_lines, x, y):

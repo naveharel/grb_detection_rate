@@ -17,6 +17,39 @@ BASE = dict(i_det=2, A_log=-4.68, f_live=0.166, t_overhead_s=15,
             epsilon_e_log10=-1, epsilon_B_log10=-4, gamma0_log10=2.5)
 
 
+@pytest.mark.parametrize("optical", [True, False])
+def test_app_minimum_cadence(optical):
+    # With no overhead and low sensitivity, the unconstrained peak is near 19 s.
+    params = dict(BASE, A_log=-2, optical_survey=optical, t_overhead_s=0,
+                  nslice_tfix_log=0, qdview_tfix_log=0)
+    data = sb.compute_all(params)
+    assert data["error"] is None
+    minimum = min(data["Y_flat"]) * 3600
+    assert minimum == 60
+    assert data["t_cont_h_flat"][0] * 3600 == minimum
+    assert data["t_cad_opt_s"] == pytest.approx(minimum)
+    assert data["R_opt"] == pytest.approx(data["R_surface_max"])
+    assert data["t_cad_fix_s"] == data["qdview_t_cad_fix_s"] == minimum
+
+
+@pytest.mark.parametrize("optical", [True, False])
+def test_app_cadence_ends_at_one_week(optical):
+    # For this sensitivity the unconstrained optimum lies well beyond a week.
+    old_setting = math.log10(30 * 86400)
+    params = dict(BASE, A_log=-10, optical_survey=optical,
+                  nslice_tfix_log=old_setting, qdview_tfix_log=old_setting)
+    data = sb.compute_all(params)
+    assert data["error"] is None
+    assert max(data["Y_flat"]) == 168
+    assert data["t_cad_opt_s"] == 7 * 86400
+    assert data["R_opt"] == pytest.approx(data["R_surface_max"])
+    assert data["t_cad_fix_s"] == data["qdview_t_cad_fix_s"] == 7 * 86400
+    assert max(data["t_cont_h_flat"] + data["t_disc_h_flat"]) == 168
+    if optical:
+        assert data["day_line_t_cad_days"] == list(range(1, 8))
+        assert data["t_disc_h_flat"] == list(range(24, 169, 24))
+
+
 @pytest.mark.parametrize("minus_one", [False, True])
 @pytest.mark.parametrize("i", [2, 3, 6])
 def test_window_equality_valid_but_next_cadence_invalid(minus_one, i):
@@ -87,14 +120,68 @@ def test_surface_slice_and_point_share_boundary_and_rates(minus_one, lf_on, exac
 
 
 @pytest.mark.parametrize("max_fields", [1.5, 2.5, 5.5, 877.7])
-def test_nonoptical_adaptive_grid_uses_whole_fields(max_fields):
+def test_nonoptical_grid_keeps_whole_fields_fixed_per_column(max_fields):
     state = sb._build_models({**BASE, "optical_survey": False,
                              "omega_srv_deg2": 47 * max_fields})
     X, T, *_ = core.compute_surface(state["model_day"], None, 2,
         optical_survey=False, color_regimes=False, t_night_s=14400, nx=30, ny=40)
     np.testing.assert_array_equal(X, np.rint(X))
+    np.testing.assert_array_equal(X, np.broadcast_to(X[0], X.shape))
     assert X.min() >= 1 and X.max() <= math.floor(state["N_exp_max"])
     assert 3600 in T and 7200 in T
+
+
+@pytest.mark.parametrize("options", [
+    dict(optical_survey=False, f_live=.05, t_overhead_s=48),
+    dict(i_det=3, win_iminus1=False, full_integral=True, win_tp=True),
+    dict(lf_on=True, s_rise=.3, s_fade=.3),
+    dict(optical_survey=False, Dmin_cm=sb.GPC_TO_CM),
+])
+def test_surface_floor_vertices_match_model_and_hover(options, monkeypatch):
+    monkeypatch.setattr(sb, "NX_REGIME", 16)
+    monkeypatch.setattr(sb, "NY_REGIME", 24)
+    monkeypatch.setattr(sb, "_OPT_GRID", dict(n0x=16, n0y=24, nfx=16, nfy=24, n_refine=0))
+    params = dict(BASE, **options)
+    state = sb._build_models(params)
+    data = sb.compute_all(params)
+    assert data["error"] is None
+    assert data["surface_edges"]
+    width = data["shape"][1]
+    columns = []
+    for row, col, points in data["surface_edges"]:
+        columns.append(col)
+        left = row * width + col
+        right = left + width
+        assert (data["Z_flat"][left] is None) != (data["Z_flat"][right] is None)
+        hours, rates, exposures, q, distance, regime = np.array(points).T
+        assert data["Y_flat"][left] < hours[0] <= hours[-1] < data["Y_flat"][right]
+        assert np.all(np.diff(hours) > 0)
+        assert min(rates) == pytest.approx(0.01, rel=1e-4)
+        assert np.all((rates >= .01) & (exposures > 0))
+        assert np.all((1 <= regime) & (regime <= 7))
+        if state["optical_on"]:
+            assert hours[-1] <= data["gap_lo_h"]
+        assert np.isfinite(q).all() and np.isfinite(distance).all()
+
+    if "Dmin_cm" in options:
+        assert len(set(columns)) < len(columns)  # Both ends of a visible interval.
+    # Compare an actual crossing to an independent point evaluation.
+    _, col, points = data["surface_edges"][len(columns) // 2]
+    h, rate, exposure, q, distance, _ = min(points, key=lambda point: point[1])
+    kwargs = sb._cr_kwargs_from_state(state)
+    del kwargs["color_on"]
+    expected = sb._eval_point(data["X_flat"][col], h * 3600, state["i_det"],
+                              model_day=state["model_day"], f_night=state["f_night"], **kwargs)
+    np.testing.assert_allclose([rate, exposure, q, distance], expected, rtol=1e-6)
+
+
+@pytest.mark.parametrize("options", [dict(toh_approx=True), dict(t_overhead_s=0), dict(qmin=14.5)])
+def test_surface_does_not_force_a_floor_at_hard_edges(options, monkeypatch):
+    monkeypatch.setattr(sb, "NX_REGIME", 16)
+    monkeypatch.setattr(sb, "NY_REGIME", 24)
+    data = sb.compute_all(dict(BASE, optical_survey=False, **options))
+    assert data["error"] is None
+    assert not data["surface_edges"]
 
 
 @pytest.mark.parametrize("minus_one", [False, True])

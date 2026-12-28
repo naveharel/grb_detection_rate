@@ -31,6 +31,10 @@ from .params import (
 # Minimum log10 R_det shown on the surface (rates below this are clipped)
 ZMIN_DISPLAY_LOG10: float = -2.0
 
+# Inclusive bounds for the app's strategy search and plots.
+TCAD_MIN_S = 60.0
+TCAD_MAX_S = 7 * DAY_S
+
 # Fraction of optical cadence grid rows allocated to continuous / gap bands
 _OPTICAL_GRID_FRAC_CONT: float = 0.45
 _OPTICAL_GRID_FRAC_GAP: float = 0.10
@@ -389,55 +393,6 @@ def discrete_regime_colorscale() -> tuple[list[list[float | str]], list[str]]:
     return cs, colors
 
 
-def _build_adaptive_N_exp_grid(
-    t_cad_1d: np.ndarray,
-    nx: int,
-    x_min: float,
-    x_max: float,
-    f_live: float,
-    t_overhead_s: float,
-    base_grid: np.ndarray,
-) -> np.ndarray:
-    """Return 2D N_exp array (ny × nx) with per-row refinement near the t_OH validity boundary.
-
-    For rows where N_boundary = f_live * t_cad / t_overhead_s lies within [N_min, N_max],
-    ~20% of the nx columns are reallocated to densely sample the approach to the boundary
-    (showing the smooth R_det → 0 decline near t_exp → 0). All other rows use a standard
-    uniform log-spaced grid. Physics are unchanged — only sampling density is adapted.
-    """
-    ny = len(t_cad_1d)
-    N_min = 10 ** x_min
-    N_max = 10 ** x_max
-    N_boundary = f_live * np.asarray(t_cad_1d, dtype=float) / t_overhead_s  # (ny,)
-
-    if nx <= 2:
-        return np.tile(base_grid, (ny, 1))
-    nx_refine = min(nx - 2, max(nx // 5, 15))
-    nx_base   = nx - nx_refine    # columns for the main surface region
-    f_split   = 0.5               # refinement zone starts at f_split × N_boundary
-
-    result = np.empty((ny, nx), dtype=float)
-
-    for i, N_b in enumerate(N_boundary):
-        if N_b >= N_max:
-            # Boundary outside grid: standard uniform log-spacing
-            result[i] = base_grid
-        else:
-            N_b_eff      = N_b * 0.999                         # stay just inside boundary
-            refine_start = max(N_min * 1.001, f_split * N_b_eff)
-
-            logN_base   = np.linspace(x_min, np.log10(refine_start), nx_base)
-            # Skip duplicate at refine_start; produces exactly nx_refine points
-            logN_refine = np.linspace(
-                np.log10(refine_start), np.log10(N_b_eff), nx_refine + 1
-            )[1:]
-
-            result[i] = 10 ** np.concatenate([logN_base, logN_refine])
-
-    # Whole fields only, including rows refined at the overhead boundary.
-    return np.clip(np.rint(result), math.ceil(N_min), math.floor(N_max))
-
-
 def _rate(
     model: DetectionRateModel,
     i_det: int,
@@ -509,15 +464,11 @@ def compute_surface(
     use true log axes while preserving the surface shape.
     """
     N_exp_max = model_day.instrument.omega_survey_max_sr / model_day.instrument.omega_exp_sr
-    x_min, x_max = 0.0, np.log10(N_exp_max)
 
-    # Cadence range requested by the app: 1 s to 1e8 s
-    t_min_s = 1.0
-    t_max_s = 1e8
+    t_min_s = TCAD_MIN_S
+    t_max_s = TCAD_MAX_S
 
     N_exp_1d = build_N_exp_grid(1.0, N_exp_max, nx)
-    nx = len(N_exp_1d)
-
     if optical_survey:
         t_cad_1d = _build_optical_tcad_grid(
             i_det=int(i_det),
@@ -527,19 +478,12 @@ def compute_surface(
             ny=ny,
             win_i_minus_one=model_day.win_i_minus_one,
         )
-        # Meshgrid with "xy" style (rows correspond to cadence, cols to N_exp)
-        N_exp, t_cad_s = np.meshgrid(N_exp_1d, t_cad_1d)
     else:
         t_cad_1d = build_tcad_grid(t_min_s, t_max_s, ny)
-        t_oh = model_day.instrument.t_overhead_s
-        f    = model_day.instrument.f_live
-        if t_oh > 0:
-            # Adaptive 2D N_exp grid: rows near the t_OH validity boundary get denser
-            # N_exp sampling to show the smooth R_det → 0 decline (not a physics change).
-            N_exp   = _build_adaptive_N_exp_grid(t_cad_1d, nx, x_min, x_max, f, t_oh, N_exp_1d)
-            t_cad_s = np.tile(t_cad_1d[:, np.newaxis], (1, nx))
-        else:
-            N_exp, t_cad_s = np.meshgrid(N_exp_1d, t_cad_1d)
+
+    # A column must keep the same whole field count while the app locates
+    # display-floor crossings between successive cadences.
+    N_exp, t_cad_s = np.meshgrid(N_exp_1d, t_cad_1d)
 
     if optical_survey:
         t_cad_eff, valid = optical_survey_tcad_seconds(

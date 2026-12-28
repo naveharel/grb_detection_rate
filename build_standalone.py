@@ -83,15 +83,14 @@ def _cs_slider(sid: str, smin: float, smax: float, step: float,
     )
 
 _CADENCE_SECONDS = (
-    [100, 200, 300, 600, 900, 1200, 1800, 2700, 3600, 5400, 7200,
+    [60, 100, 200, 300, 600, 900, 1200, 1800, 2700, 3600, 5400, 7200,
      3528, 7056, 10800, 14400, 21600, 28800, 43200, 64800]
-    + [days * 86400 for days in (1, 1.5, 2, 3, 4, 5, 7, 10, 14, 21,
-                                 30, 42, 60, 90, 120, 180, 270, 365)]
+    + [days * 86400 for days in (1, 1.5, 2, 3, 4, 5, 6, 7)]
 )
 _CADENCE_LOGS = sorted(math.log10(t) for t in _CADENCE_SECONDS)
 _CADENCE_MARKS = [(math.log10(t), label) for t, label in
-                  [(100, '100 s'), (3600, '1 hr'), (86400, '1 day'),
-                   (172800, '2 day'), (604800, '1 wk'), (365 * 86400, '1 yr')]]
+                  [(60, '1 min'), (3600, '1 hr'), (86400, '1 day'),
+                   (172800, '2 day'), (604800, '1 wk')]]
 _FIELD_LOGS = [math.log10(n) for n in
                (1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 53, 70, 100, 150, 160, 200,
                 300, 500, 700, 1000, 1500, 2000, 3000, 5000, 7000, 10000)]
@@ -102,7 +101,7 @@ _SLIDERS = [
     ('FLIVE',       'flive',       0.01,   1,       0.001,  0.166,   [(0.01,'0.01'),(0.166,'0.166'),(0.5,'0.5'),(1,'1')]),
     ('ALOG',        'Alog',        -12,    -2,      0.01,   -4.68,   [(-12,'-12'),(-8,'-8'),(-4.68,'-4.68'),(-2,'-2')]),
     ('OMEGAEXP',    'omegaexp',    1,      250,     0.1,    47,      [(1,'1'),(47,'47'),(100,'100'),(200,'200'),(250,'250')]),
-    ('TOH',         'toh',         0,      60,      0.5,    0,       [(0,'0'),(15,'15'),(30,'30'),(60,'60')]),
+    ('TOH',         'toh',         0,      60,      0.5,    15,      [(0,'0'),(15,'15'),(30,'30'),(60,'60')]),
     ('OMEGA_SRV',   'omega_srv',   100,    41253,   100,    41253,   [(100,'100'),(10000,'10k'),(15000,'15k'),(30000,'30k'),(41253,'41k')]),
     ('QMIN',        'qmin',        0,      14.5,    0.01,   0,       [(0,'0'),(1,'1'),(2,'2'),(5,'5'),(10,'10'),(14.5,'14.5')]),
     ('DMIN',        'Dmin',        0,      12,      0.01,   0,       [(0,'0'),(1,'1'),(4.55,'4.55'),(8,'8'),(12,'12')]),
@@ -129,7 +128,7 @@ _SLIDERS = [
     ('L1DAY_LOG',   'l1day_log',   24,     36,      0.01,   30,      [(24,'24'),(32,'32'),(36,'36')]),
     # Exact physical anchors; logarithms are only slider coordinates. The hidden
     # range uses step="any" while the custom control enforces these positions.
-    ('NSLICE_TFIX', 'nslice-tfix', 2, 8, 0.001, math.log10(86400),
+    ('NSLICE_TFIX', 'nslice-tfix', _CADENCE_LOGS[0], _CADENCE_LOGS[-1], 0.001, math.log10(86400),
         _CADENCE_MARKS, 'nslice-tfix-slider', _CADENCE_LOGS),
     ('TSLICE_NFIX', 'tslice-nfix', 0, 4, 0.001, 2.0,
         [(0,'1'),(1,'10'),(2,'100'),(3,'1k'),(4,'10k')],
@@ -137,7 +136,7 @@ _SLIDERS = [
     ('QDVIEW_NFIX', 'qdview-nfix', 0, 4, 0.001, 2.0,
         [(0,'1'),(1,'10'),(2,'100'),(3,'1k'),(4,'10k')],
         'qdview-nfix-slider', _FIELD_LOGS),
-    ('QDVIEW_TFIX', 'qdview-tfix', 2, 8, 0.001, math.log10(86400),
+    ('QDVIEW_TFIX', 'qdview-tfix', _CADENCE_LOGS[0], _CADENCE_LOGS[-1], 0.001, math.log10(86400),
         _CADENCE_MARKS, 'qdview-tfix-slider', _CADENCE_LOGS),
 ]
 
