@@ -15,7 +15,6 @@ const CORAL = '#f87171';
 const VIOLET = '#a78bfa';   // ZTF high-cadence reference marker
 const GRAY_DIM = '#5a6b85'; // ZTF marker when current params differ from preset
 const ZMIN_LOG = -2;
-const PRESET_REFERENCE_TOOLTIP = 'Uses this survey’s preset instrument and cadence with the current GRB population and selection settings.';
 const ZTF_REFERENCE_TOOLTIP = 'Uses the current instrument and GRB settings at the ZTF reference point.';
 
 // Explicit Plasma colorscale (from plotly.colors.sequential.Plasma resolved via
@@ -48,8 +47,12 @@ const PRESETS = {
   ztf_hc:     {i:2, f_live:0.166, A_log:-4.68, omega_exp:47, t_oh:15, t_night:6, optical:true, pointings:53, cadence_s:3528, nu_log:defaultNuLog},
 };
 const lastPresets = JSON.parse(document.getElementById('last-presets').textContent);
+// Loading a preset changes the instrument. Plotting a reference supplies only
+// its coordinates, so even a different preset's marker samples this surface.
+const lastCoordinates = {};
 for (const [key, preset] of Object.entries(lastPresets)) {
   PRESETS[key] = preset;
+  lastCoordinates[key] = [preset.pointings, preset.cadence_s];
   document.getElementById('preset-select').add(new Option(preset.label, key));
 }
 // Map preset keys to DOM slider/switch IDs.
@@ -605,14 +608,8 @@ document.getElementById('preset-select').addEventListener('change', function() {
   triggerUpdate();
 });
 
-// True when the current sidebar matches this preset on the parameters that
-// actually define/affect the ZTF marker, including its observing window.
-// Ω_srv,max and the physics sliders are intentionally
-// ignored — the marker hard-codes ZTF's footprint, and physics is the shared GRB
-// population rather than a survey property. The rise/fade identification cuts
-// (s_rise, s_fade) are also excluded: they are free user knobs, not part of a
-// survey's identity, so toggling them does not gray the marker. Used to gray the
-// ZTF metrics/markers when the current configuration is no longer that survey.
+// Dim references whose survey settings differ from the active sidebar.
+// Population, selection cuts and the area cap are shared across strategies.
 function paramsMatchPreset(key) {
   const p = PRESETS[key];
   if (!p) return false;
@@ -923,14 +920,15 @@ async function runUpdate() {
       const pyResult = pyComputeAll(pyParams);
       data = pyResult.toJs({ dict_converter: Object.fromEntries });
       pyResult.destroy();
-      if (!data.error && _activePresetKey?.startsWith('last_')) {
-        const presets = pyodide.toPy(lastPresets);
+      if (!data.error && lastCoordinates[_activePresetKey]) {
+        const coordinates = pyodide.toPy(lastCoordinates);
+        let points;
         try {
-          const points = pyReferencePoints(pyParams, presets);
+          points = pyReferencePoints(pyParams, coordinates);
           data.referencePoints = points.toJs({dict_converter: Object.fromEntries});
-          points.destroy();
         } finally {
-          presets.destroy();
+          points?.destroy();
+          coordinates.destroy();
         }
       }
     } finally {
@@ -1468,6 +1466,10 @@ function render3DSurface(data, params) {
     traces.push(trace);
   }
 
+  // The usual angle projects LAST LC onto the optimum. Rotate the initial
+  // LAST view slightly and place their labels on opposite sides.
+  const showLast = !!data.referencePoints;
+  const eye = showLast ? {x: -1.65, y: -1.25, z: 0.72} : {x: -1.48, y: -1.48, z: 0.70};
   // Optimal marker
   if (data.N_opt != null && data.R_opt != null && isFinite(data.R_opt)) {
     traces.push({
@@ -1475,7 +1477,7 @@ function render3DSurface(data, params) {
       x: [data.N_opt], y: [data.t_cad_opt_h], z: [data.R_opt],
       mode: 'markers+text',
       marker: {size: 10, color: AMBER, symbol: 'diamond'},
-      text: ['Optimum'], textposition: 'top center',
+      text: ['Optimum'], textposition: showLast ? 'top right' : 'top center',
       name: 'Optimum',
       hovertemplate: markerHover3D('Grid optimum', data.t_exp_opt_s, data.q_med_opt, data.D_med_Gpc_opt),
     });
@@ -1484,15 +1486,21 @@ function render3DSurface(data, params) {
   const references = surveyReferences(data);
   for (const ref of references) {
     if (ref.rate == null || !isFinite(ref.rate)) continue;
-    traces.push({
+    const trace = {
       type: 'scatter3d', mode: 'markers+text',
       x: [ref.n], y: [ref.cadence / 3600], z: [ref.rate],
       marker: {size: 9, color: ref.dim ? GRAY_DIM : ref.color, symbol: ref.symbol,
                opacity: ref.dim ? 0.45 : 1},
-      text: [ref.label], textposition: 'top center', name: ref.name,
-      hovertemplate: markerHover3D(data.referencePoints ? ref.name + '<br>' + ref.tooltip : ref.name,
-                                   ref.exposure, ref.q, ref.distance),
-    });
+      text: [ref.label], name: ref.name,
+      textposition: showLast ? ref.textposition : 'top center',
+    };
+    if (lastCoordinates[ref.key]) {
+      trace.hoverinfo = 'skip';
+    } else {
+      const label = showLast ? ref.name + '<br>' + ZTF_REFERENCE_TOOLTIP : ref.name;
+      trace.hovertemplate = markerHover3D(label, ref.exposure, ref.q, ref.distance);
+    }
+    traces.push(trace);
   }
 
   // Include the surface max in Rmax so the zaxis adapts to actual data even
@@ -1544,7 +1552,7 @@ function render3DSurface(data, params) {
       aspectmode: 'manual', aspectratio: {x: 1.2, y: 1.2, z: 0.9},
       // Plotly.js uses scene.camera (not top-level scene_camera which is a Plotly.py convention).
       // Must live inside `scene` for the initial view to actually apply.
-      camera: {eye: {x: -1.48, y: -1.48, z: 0.70}, up: {x: 0, y: 0, z: 1}, center: {x: 0, y: 0, z: -0.2}},
+      camera: {eye, up: {x: 0, y: 0, z: 1}, center: {x: 0, y: 0, z: -0.2}},
     },
     margin: {l: 0, r: 0, b: 0, t: 0},
     legend: {orientation: 'v', x: 0.01, y: 0.98, xanchor: 'left', yanchor: 'top', font: {size: 11}, bgcolor: 'rgba(0,0,0,0)'},
@@ -2533,9 +2541,9 @@ window.addEventListener('resize', () => {
 // The bridge evaluates both ZTF references on the active surface.
 function surveyReferences(data) {
   const refs = [
-    {key:'ztf_public', suffix:'ztf', label:'ZTF public', name:'ZTF public', color:CORAL, symbol:'circle'},
-    {key:'ztf_hc', suffix:'ztf_hc', label:'ZTF HC', name:'ZTF high-cadence', color:VIOLET, symbol:'square'},
-  ].map(ref => ({...ref, dim:!paramsMatchPreset(ref.key), tooltip:ZTF_REFERENCE_TOOLTIP,
+    {key:'ztf_public', suffix:'ztf', label:'ZTF public', name:'ZTF public', color:CORAL, symbol:'circle', textposition:'middle right'},
+    {key:'ztf_hc', suffix:'ztf_hc', label:'ZTF HC', name:'ZTF high-cadence', color:VIOLET, symbol:'square', textposition:'bottom right'},
+  ].map(ref => ({...ref, dim:!paramsMatchPreset(ref.key),
     rate:data['R_' + ref.suffix], n:data['N_' + ref.suffix],
     cadence:data['t_cad_' + ref.suffix + '_s'], exposure:data['t_exp_' + ref.suffix + '_s'],
     q:data['q_med_' + ref.suffix], distance:data['D_med_Gpc_' + ref.suffix]}));
@@ -2544,7 +2552,7 @@ function surveyReferences(data) {
       const label = PRESETS[key].label;
       const {color, symbol} = refs.find(ref => ref.key === counterpart);
       refs.push({...data.referencePoints[key], key, name:label, label, barLabel, color, symbol,
-                 dim:false, tooltip:PRESET_REFERENCE_TOOLTIP});
+                 dim:!paramsMatchPreset(key), textposition:'top left'});
     }
   }
   return refs;
@@ -2560,7 +2568,7 @@ function updateMetricsBar(data) {
     const ref = displayed[index];
     const group = document.getElementById('mg-' + slot);
     if (!group.dataset.ztfTitle) group.dataset.ztfTitle = group.title;
-    group.title = data.referencePoints ? PRESET_REFERENCE_TOOLTIP : group.dataset.ztfTitle;
+    group.title = data.referencePoints ? '' : group.dataset.ztfTitle;
     const heading = group.querySelector('.metric-group-label');
     const rate = document.getElementById('m-R-' + slot);
     const accent = ref.color === VIOLET ? 'var(--violet)' : 'var(--coral)';
@@ -2685,25 +2693,7 @@ async function initPyodide() {
     setStatus('Preparing model…', true);
     await pyodide.runPythonAsync(`
 import standalone_bridge as _b
-def _ui_reference_points(params, presets):
-    points = {}
-    for key, preset in presets.items():
-        settings = dict(params, A_log=preset["A_log"], f_live=preset["f_live"],
-                        t_overhead_s=preset["t_oh"], t_night_h=preset["t_night"],
-                        omega_exp_deg2=preset["omega_exp"], optical_survey=preset["optical"],
-                        nu_log10=preset.get("nu_log", params["nu_log10"]))
-        state = _b._build_models(settings)
-        fields = min(preset["pointings"], int(state["N_exp_max"]))
-        cadence = preset["cadence_s"]
-        kwargs = _b._cr_kwargs_from_state(state)
-        del kwargs["color_on"]
-        rate, exposure, q, distance = _b._eval_point(
-            fields, cadence, state["i_det"], model_day=state["model_day"],
-            f_night=state["f_night"], **kwargs)
-        visible = rate >= 10 ** _b.ZMIN_DISPLAY_LOG10
-        points[key] = dict(n=fields, cadence=cadence, rate=rate if visible else None,
-                           exposure=exposure if visible else None, q=q, distance=distance)
-    return points
+from reference_points import reference_points as _ui_reference_points
 
 def _ui_normalization_scales(params):
     model = _b._build_models(dict(params, lf_on=False, optical_survey=False,

@@ -346,21 +346,37 @@ def test_last_presets_apply_complete_400_second_visits(page):
         assert exposure == pytest.approx(400)
         assert page.locator('#mg-ztf .metric-group-label').text_content() == 'LAST HC'
         assert page.locator('#mg-hc .metric-group-label').text_content() == 'LAST LC'
-        points = {trace['name']: trace for trace in read_traces(page)
+        traces = read_traces(page)
+        surface = next(trace for trace in traces if trace.get('type') == 'surface')
+        points = {trace['name']: trace for trace in traces
                   if trace.get('type') == 'scatter3d' and trace.get('name')}
         for label, n, hours, slot in [('LAST high-cadence', 6, 0.75, 'ztf'), ('LAST low-cadence', 24, 3, 'hc')]:
             trace = points[label]
             assert trace['x'] == [n] and trace['y'] == [hours]
+            assert trace.get('hoverinfo') == 'skip' and not trace.get('hovertemplate')
+            assert not page.locator('#mg-' + slot).get_attribute('title')
+            # Both LAST coordinates are sampled exactly at the default grid
+            # resolution. Require full precision even for the inactive marker.
+            row = next(i for i, ys in enumerate(surface['y']) if ys[0] == hours)
+            column = surface['x'][row].index(n)
+            assert trace['z'][0] == pytest.approx(surface['z'][row][column], rel=1e-9)
+            assert (trace['marker']['opacity'] < 1) == (fields != n)
+            assert page.locator('#mg-' + slot).evaluate(
+                "group => group.classList.contains('metric-dimmed')") == (fields != n)
             assert page.locator('#m-R-' + slot).inner_text() == page.evaluate("r => fmtR(r) + ' /yr'", trace['z'][0])
             if fields == n:
                 assert trace['z'][0] == pytest.approx(page.evaluate("() => _lastData.qdview_total_rate_q"))
+        assert points['Optimum'].get('hovertemplate')
         for label, n, hours, suffix in [('ZTF public', 160, 2.94, 'ztf'), ('ZTF high-cadence', 53, 0.98, 'ztf_hc')]:
+            assert points[label].get('hovertemplate')
             assert points[label]['x'] == [n] and points[label]['y'] == [hours]
             assert points[label]['z'][0] > 0
             assert points[label]['z'][0] == pytest.approx(page.evaluate("s => _lastData['R_' + s]", suffix))
 
         select_preset(page, 'ztf_hc' if key == 'last_hc' else 'ztf_public')
         assert page.evaluate("() => readParams().nu_log10") == 14.7
+        for slot in ('ztf', 'hc'):
+            assert page.locator('#mg-' + slot).get_attribute('title')
 
     assert page.locator('#mg-ztf .metric-group-label').text_content() == 'ZTF public'
     assert not any(t.get('name', '').startswith('LAST') for t in read_traces(page))
@@ -646,10 +662,16 @@ def _linear_interp_on_dayline(day_lines, x, y):
     return None
 
 
-@pytest.mark.parametrize("preset", ["none", "ztf_public", "ztf_hc"])
-def test_markers_sit_on_rendered_surface(page, preset):
-    if preset != "none":
-        select_preset(page, preset)
+def test_markers_sit_on_rendered_surface(page):
+    """Exercise the real dropdown, including optional and newly added presets."""
+    for preset in ["none", *preset_options(page)]:
+        if preset != "none":
+            select_preset(page, preset)
+        assert not status_is_error(page), _status_text(page)
+        _assert_markers_on_graph(page, preset)
+
+
+def _assert_markers_on_graph(page, preset):
     traces = read_traces(page)
     surface = next((t for t in traces if t.get("type") == "surface"), None)
     assert surface is not None, "no surface trace drawn"
@@ -658,11 +680,10 @@ def test_markers_sit_on_rendered_surface(page, preset):
     markers = [t for t in traces if t.get("type") == "scatter3d" and t.get("mode") == "markers+text"]
     assert markers, "no marker traces drawn"
 
-    checked = 0
     for m in markers:
         x, y, z = m["x"][0], m["y"][0], m["z"][0]
-        if x is None or y is None or z is None:
-            continue
+        where = f"[{preset}] marker {m.get('name')!r} at (x={x}, y={y})"
+        assert all(v is not None and math.isfinite(v) and v > 0 for v in (x, y, z)), where
         interp = _bilinear_interp(surface["x"], surface["y"], surface["z"], x, y)
         source = "surface"
         if interp is None:
@@ -671,15 +692,12 @@ def test_markers_sit_on_rendered_surface(page, preset):
             # (web/app.js render3DSurface) — check against that line instead.
             interp = _linear_interp_on_dayline(day_lines, x, y)
             source = "day-line"
-        if interp is None:
-            continue
-        assert math.isclose(z, interp, rel_tol=0.05, abs_tol=0.05), (
-            f"[{preset}] marker {m.get('name')!r} at (x={x}, y={y}) has "
+        assert interp is not None, f"{where} has no surface or day-line beneath it"
+        assert math.isclose(z, interp, rel_tol=0.05), (
+            f"{where} has "
             f"z={z} but the rendered {source} there is {interp} — "
             f"marker does not sit on the graph"
         )
-        checked += 1
-    assert checked >= 1, f"[{preset}] no marker fell on either the surface or a day-line to check"
 
 
 # --------------------------------------------------------------------------- #

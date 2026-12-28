@@ -1,6 +1,6 @@
 """Build script for the standalone GRB Detection Rate HTML app.
 
-Zips grb_detect/ + standalone_bridge.py, base64-encodes the zip,
+Zips grb_detect/, standalone_bridge.py and web/reference_points.py, base64-encodes the zip,
 injects it into the HTML template, and writes grb_detection_rate.html.
 
 Usage:
@@ -155,15 +155,16 @@ def build() -> None:
     if not bridge.exists():
         raise FileNotFoundError(f"standalone_bridge.py not found at {bridge}")
 
+    web = ROOT / "web"
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for py in sorted((ROOT / "grb_detect").rglob("*.py")):
             if "__pycache__" not in py.parts:
                 zf.write(py, py.relative_to(ROOT))
         zf.write(bridge, "standalone_bridge.py")
+        zf.write(web / "reference_points.py", "reference_points.py")
     zip_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
-    web = ROOT / "web"
     html = (web / "template.html").read_text(encoding="utf-8")
     # Removing the optional catalog and rebuilding drops both LAST modes.
     last_catalog = web / "last_presets.json"

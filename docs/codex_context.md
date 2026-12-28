@@ -373,6 +373,39 @@ window or subday optical behavior. Existing paper figures explicitly use
 ZTF_PUBLIC_LEGACY, retaining their historical two-day setup. Current preset
 metadata includes the effective window and visits per window.
 
+### Marker regression checks
+
+Loading a preset changes the instrument. Drawing its comparison marker only
+supplies coordinates. In particular, LAST HC and LC use 236.8 and 118.4 square
+degrees per pointing. Using each marker's own instrument put the inactive
+marker at half or twice the surface rate while the active marker, its metrics
+and the distribution tabs all agreed. Dimming a reference indicates a preset
+mismatch. Its rate must still describe the displayed model. Keep the LAST
+markers and metrics free of hover text. Restore ZTF tooltips on switching back.
+
+For additional markers, pass only pointing counts and cadences in seconds to
+`web/reference_points.py`, together with the same sidebar parameters sent to
+`compute_all`. Keep markers, hover values and metrics together. Hide invalid
+or below-floor results, including exposure and both medians. Keep the engine
+and bridge read-only for UI changes.
+
+Before changing this behavior, reproduce the failure in a test. Rebuild and run
+both checks from the repository root after the change.
+
+```powershell
+.venv/Scripts/python.exe build_standalone.py
+.venv/Scripts/python.exe -m pytest tests/test_marker_on_graph.py -q
+$env:GRB_E2E_BROWSER_CHANNEL = 'msedge'  # omit for Playwright's bundled Chromium
+.venv/Scripts/python.exe -m pytest tests/test_browser_e2e.py -k 'marker or last_presets' -q -rs
+```
+
+The native checks compare each LAST reference with the active model's slice.
+The browser test iterates the actual dropdown and checks every drawn marker
+against Plotly's surface or integer-day lines. For a new preset also assert
+that its expected markers are present, so dropping one cannot hide a failure.
+Check both switching directions. A skipped browser test leaves the rendered
+plot unverified.
+
 ## Distribution-view audit (2026-11-21)
 
 See [qd_view_audit.md](qd_view_audit.md) for current contracts and verification.

@@ -1,7 +1,7 @@
 """Markers must lie on the displayed graph.
 
-Invariant: every point drawn on the 3D plot (the grid optimum, and the ZTF
-public / ZTF high-cadence reference points) is a *sample of the function that
+Invariant: every point drawn on the 3D plot (the optimum and all survey
+references, including inactive presets) is a *sample of the function that
 plot displays* — the same shared model_day/model_night the surface uses, not
 some other model or a stale evaluation.
 
@@ -21,12 +21,15 @@ Run with::
 """
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path
 
 import pytest
 
 import standalone_bridge as sb
 from grb_detect.core import ZMIN_DISPLAY_LOG10
+from web.reference_points import reference_points
 
 GPC_TO_CM = 3.085677581491367e27
 
@@ -162,6 +165,50 @@ def test_markers_are_samples_of_the_displayed_model(name, overrides):
                     f"displayed model's {exp!r} — marker off the graph")
         checked += 1
     assert checked >= 2, f"[{name}] too few markers checked ({checked})"
+
+
+_LAST_CATALOG = Path(__file__).resolve().parents[1] / "web" / "last_presets.json"
+_LAST = json.loads(_LAST_CATALOG.read_text(encoding="utf-8")) if _LAST_CATALOG.exists() else {}
+
+
+@pytest.mark.parametrize("active", list(_LAST))
+@pytest.mark.parametrize("changes", [
+    {}, {"full_integral": True, "win_tp": True, "s_fade": 0.3}, {"lf_on": True},
+    {"omega_srv_deg2": 2000, "qmin": 1.0},
+], ids=["default", "exact-fade", "lf", "area-cap-and-cut"])
+def test_all_last_references_match_active_slices(active, changes):
+    """The two instruments differ by a factor of two in field of view.
+    Checking only the selected marker misses both directions of this bug.
+    """
+    preset = _LAST[active]
+    params = dict(BASE, optical_survey=preset["optical"], i_det=preset["i"],
+                  f_live=preset["f_live"], t_night_h=preset["t_night"],
+                  A_log=preset["A_log"], nu_log10=preset["nu_log"],
+                  omega_exp_deg2=preset["omega_exp"], t_overhead_s=preset["t_oh"])
+    params.update(changes)
+    coords = {key: (p["pointings"], p["cadence_s"]) for key, p in _LAST.items()}
+    points = reference_points(params, coords)
+    for key, (n, cadence) in coords.items():
+        point = points[key]
+        sweep = sb.compute_nslice(params, cadence)
+        fields = sweep["N_sweep_flat"]
+        assert point["n"] == min(n, max(fields))
+        assert point["cadence"] == cadence
+        index = fields.index(point["n"])
+        for name, column in [("rate", "R"), ("exposure", "t_exp"),
+                             ("q", "q_med"), ("distance", "D_med_Gpc")]:
+            expected = sweep[f"N_sweep_{column}_flat"][index]
+            assert expected is not None
+            assert point[name] == pytest.approx(expected, rel=1e-9), (active, key, name)
+
+
+@pytest.mark.parametrize("changes", [{"qmin": 12.0}, {"i_det": 4}],
+                         ids=["below-floor", "outside-night"])
+def test_hidden_reference_clears_all_values(changes):
+    params = {**BASE, **CONFIGS["ztf_hc_preset"], **changes}
+    point = reference_points(params, {"reference": (24, 10800)})["reference"]
+    assert (point["n"], point["cadence"]) == (24, 10800)
+    assert all(point[key] is None for key in ("rate", "exposure", "q", "distance"))
 
 
 def test_ztf_markers_present_at_optical_defaults():
